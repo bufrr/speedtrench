@@ -1,0 +1,9 @@
+{
+  "op": "subscribe",
+  "args": [
+    {
+      "channel": "dex-market-meme-token-private",
+      "extraParams": "{\"client\":1,\"subId\":\"test\",\"onlyRwaQuote\":\"0\",\"onlyMemeQuote\":\"0\",\"marketRankingFilterNewList\":[{\"chainId\":\"501\",\"rankType\":\"1\",\"protocolIdList\":[\"120596\",\"139048\",\"136266\",\"139661\",\"129813\",\"141620\",\"133933\",\"134788\",\"137346\",\"121201\",\"136137\",\"136460\",\"141948\"],\"tokenTypeList\":[\"2\",\"4\"]}]}"
+    }
+  ]
+}

@@ -1,0 +1,877 @@
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    path::Path,
+    time::Instant,
+};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::now_rfc3339_millis;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservationMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okx_create_time_ms: Option<i64>,
+}
+
+/// Runtime telemetry updates emitted by Geyser gRPC, Solana RPC WS, and OKX WS workers.
+#[derive(Debug, Clone)]
+pub enum SourceTelemetryEvent {
+    Status {
+        source: String,
+        transport: String,
+        status: String,
+    },
+    RawEvent {
+        source: String,
+    },
+    RttMs {
+        source: String,
+        rtt_ms: f64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct SourceRuntimeState {
+    transport: String,
+    status: String,
+    raw_events: usize,
+    rtt_samples_ms: Vec<f64>,
+}
+
+impl Default for SourceRuntimeState {
+    fn default() -> Self {
+        Self {
+            transport: "unknown".to_owned(),
+            status: "idle".to_owned(),
+            raw_events: 0,
+            rtt_samples_ms: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FirstSeen {
+    pub instant: Instant,
+    pub wall_utc_ms: i64,
+    pub wall_utc_rfc3339: String,
+    pub meta: ObservationMeta,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveDelta {
+    pub earlier_source: String,
+    pub delta_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordOutcome {
+    pub is_first_overall: bool,
+    pub deltas_vs_existing: Vec<LiveDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceStats {
+    pub source: String,
+    pub transport: String,
+    pub status: String,
+    pub raw_events: usize,
+    pub total_seen: usize,
+    pub unique_only: usize,
+    pub missed: usize,
+    pub coverage_pct: f64,
+    pub rtt_samples: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_min_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_p50_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_avg_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_max_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairwiseStats {
+    pub source_a: String,
+    pub source_b: String,
+    pub label: String,
+    pub n: usize,
+    pub a_first: usize,
+    pub b_first: usize,
+    pub ties: usize,
+    pub a_win_rate_pct: f64,
+    pub b_win_rate_pct: f64,
+    pub min_ms: f64,
+    pub p25_ms: f64,
+    pub p50_ms: f64,
+    pub p75_ms: f64,
+    pub p90_ms: f64,
+    pub max_ms: f64,
+    pub avg_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenSourceArrival {
+    pub source: String,
+    pub observed_at: String,
+    pub delta_from_first_ms: f64,
+    pub is_fastest: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub okx_create_time_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenArrivalRow {
+    pub mint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    pub first_seen_at: String,
+    pub fastest_source: String,
+    pub arrivals: Vec<TokenSourceArrival>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchmarkSummary {
+    pub generated_at: String,
+    pub elapsed_secs: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_display: Option<String>,
+    pub total_unique_mints: usize,
+    pub sources: Vec<SourceStats>,
+    pub pairwise: Vec<PairwiseStats>,
+    pub okx_create_time_vs_geyser: Vec<PairwiseStats>,
+    pub tokens: Vec<TokenArrivalRow>,
+}
+
+/// Single-clock (`std::time::Instant`) multi-source first-seen tracker.
+pub struct LatencyTracker {
+    started_at: Instant,
+    proxy_display: Option<String>,
+    sources: Vec<String>,
+    runtime_state: HashMap<String, SourceRuntimeState>,
+    per_mint: HashMap<String, HashMap<String, FirstSeen>>,
+}
+
+impl LatencyTracker {
+    pub fn new(initial_sources: Vec<String>) -> Self {
+        let mut sources = Vec::new();
+        for s in initial_sources {
+            if !sources.contains(&s) {
+                sources.push(s);
+            }
+        }
+        Self {
+            started_at: Instant::now(),
+            proxy_display: None,
+            sources,
+            runtime_state: HashMap::new(),
+            per_mint: HashMap::new(),
+        }
+    }
+
+    pub fn set_proxy_display(&mut self, masked: Option<String>) {
+        self.proxy_display = masked;
+    }
+
+    pub fn register_source(&mut self, source: &str) {
+        if !self.sources.iter().any(|s| s == source) {
+            self.sources.push(source.to_owned());
+        }
+    }
+
+    pub fn set_source_transport(&mut self, source: &str, transport: &str) {
+        self.register_source(source);
+        let state = self.runtime_state.entry(source.to_owned()).or_default();
+        state.transport = transport.to_owned();
+    }
+
+    pub fn apply_telemetry(&mut self, ev: SourceTelemetryEvent) {
+        match ev {
+            SourceTelemetryEvent::Status {
+                source,
+                transport,
+                status,
+            } => {
+                self.register_source(&source);
+                let state = self.runtime_state.entry(source).or_default();
+                state.transport = transport;
+                state.status = status;
+            }
+            SourceTelemetryEvent::RawEvent { source } => {
+                self.register_source(&source);
+                let state = self.runtime_state.entry(source).or_default();
+                state.raw_events += 1;
+            }
+            SourceTelemetryEvent::RttMs { source, rtt_ms } => {
+                if rtt_ms.is_finite() && rtt_ms >= 0.0 {
+                    self.register_source(&source);
+                    let state = self.runtime_state.entry(source).or_default();
+                    state.rtt_samples_ms.push(rtt_ms);
+                }
+            }
+        }
+    }
+
+    /// Record a `(source, mint)` observation using the shared process monotonic clock.
+    ///
+    /// When `allow_new_mints` is `false` (used during post-duration grace drain),
+    /// observations for mints not already seen by another source are ignored.
+    /// Returns `None` if `(source, mint)` was already recorded or skipped by grace mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &mut self,
+        source: &str,
+        mint: &str,
+        instant: Instant,
+        wall_utc_ms: i64,
+        wall_utc_rfc3339: String,
+        meta: ObservationMeta,
+        allow_new_mints: bool,
+    ) -> Option<RecordOutcome> {
+        self.register_source(source);
+
+        if !allow_new_mints && !self.per_mint.contains_key(mint) {
+            return None;
+        }
+
+        let entry = self.per_mint.entry(mint.to_owned()).or_default();
+        if entry.contains_key(source) {
+            return None;
+        }
+
+        let is_first_overall = entry.is_empty();
+        let mut deltas_vs_existing: Vec<LiveDelta> = entry
+            .iter()
+            .map(|(other_src, other_obs)| LiveDelta {
+                earlier_source: other_src.clone(),
+                delta_ms: signed_delta_ms(other_obs.instant, instant),
+            })
+            .collect();
+        deltas_vs_existing.sort_by(|a, b| a.earlier_source.cmp(&b.earlier_source));
+
+        entry.insert(
+            source.to_owned(),
+            FirstSeen {
+                instant,
+                wall_utc_ms,
+                wall_utc_rfc3339,
+                meta,
+            },
+        );
+
+        Some(RecordOutcome {
+            is_first_overall,
+            deltas_vs_existing,
+        })
+    }
+
+    pub fn unique_mints(&self) -> usize {
+        self.per_mint.len()
+    }
+
+    pub fn summarize(&self) -> BenchmarkSummary {
+        let elapsed_secs = self.started_at.elapsed().as_secs_f64();
+        let total_unique_mints = self.per_mint.len();
+
+        let sources: Vec<SourceStats> = self
+            .sources
+            .iter()
+            .map(|src| {
+                let mut total_seen = 0usize;
+                let mut unique_only = 0usize;
+                for obs_map in self.per_mint.values() {
+                    if obs_map.contains_key(src) {
+                        total_seen += 1;
+                        if obs_map.len() == 1 {
+                            unique_only += 1;
+                        }
+                    }
+                }
+                let missed = total_unique_mints.saturating_sub(total_seen);
+                let coverage_pct = if total_unique_mints > 0 {
+                    (total_seen as f64 / total_unique_mints as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let state = self.runtime_state.get(src);
+                let (rtt_samples, rtt_min_ms, rtt_p50_ms, rtt_avg_ms, rtt_max_ms) = state
+                    .filter(|s| !s.rtt_samples_ms.is_empty())
+                    .map(|s| {
+                        let mut sorted = s.rtt_samples_ms.clone();
+                        sorted.sort_by(|a, b| a.total_cmp(b));
+                        let n = sorted.len();
+                        let sum: f64 = sorted.iter().sum();
+                        (
+                            n,
+                            Some(sorted[0]),
+                            Some(nearest_rank_percentile(&sorted, 50)),
+                            Some(sum / n as f64),
+                            Some(sorted[n - 1]),
+                        )
+                    })
+                    .unwrap_or((0, None, None, None, None));
+
+                SourceStats {
+                    source: src.clone(),
+                    transport: state
+                        .map(|s| s.transport.clone())
+                        .unwrap_or_else(|| default_transport_label(src).to_owned()),
+                    status: state
+                        .map(|s| s.status.clone())
+                        .unwrap_or_else(|| "idle".to_owned()),
+                    raw_events: state.map(|s| s.raw_events).unwrap_or(total_seen),
+                    total_seen,
+                    unique_only,
+                    missed,
+                    coverage_pct,
+                    rtt_samples,
+                    rtt_min_ms,
+                    rtt_p50_ms,
+                    rtt_avg_ms,
+                    rtt_max_ms,
+                }
+            })
+            .collect();
+
+        let geyser_sources: Vec<&str> = self
+            .sources
+            .iter()
+            .filter(|s| !is_okx_source(s))
+            .map(String::as_str)
+            .collect();
+        let okx_sources: Vec<&str> = self
+            .sources
+            .iter()
+            .filter(|s| is_okx_source(s))
+            .map(String::as_str)
+            .collect();
+
+        let mut ordered_pairs: Vec<(&str, &str)> = Vec::new();
+        // 1. OKX - each Geyser (source_a = geyser, source_b = okx)
+        for &okx in &okx_sources {
+            for &geyser in &geyser_sources {
+                ordered_pairs.push((geyser, okx));
+            }
+        }
+        // 2. Geyser_B - Geyser_A
+        for i in 0..geyser_sources.len() {
+            for j in (i + 1)..geyser_sources.len() {
+                ordered_pairs.push((geyser_sources[i], geyser_sources[j]));
+            }
+        }
+        // 3. OKX_B - OKX_A (e.g. iprivate - ipublic)
+        for i in 0..okx_sources.len() {
+            for j in (i + 1)..okx_sources.len() {
+                ordered_pairs.push((okx_sources[i], okx_sources[j]));
+            }
+        }
+
+        let mut pairwise = Vec::new();
+        for (src_a, src_b) in ordered_pairs {
+            let mut deltas = Vec::new();
+            for obs_map in self.per_mint.values() {
+                if let (Some(a), Some(b)) = (obs_map.get(src_a), obs_map.get(src_b)) {
+                    deltas.push(signed_delta_ms(a.instant, b.instant));
+                }
+            }
+            if let Some(stats) = compute_pairwise_from_deltas(
+                src_a,
+                src_b,
+                format!("{src_b} - {src_a}"),
+                &deltas,
+            ) {
+                pairwise.push(stats);
+            }
+        }
+
+        let mut okx_create_time_vs_geyser = Vec::new();
+        for &okx in &okx_sources {
+            for &geyser in &geyser_sources {
+                let mut deltas = Vec::new();
+                for obs_map in self.per_mint.values() {
+                    if let (Some(g_obs), Some(o_obs)) = (obs_map.get(geyser), obs_map.get(okx))
+                        && let Some(create_ms) = o_obs.meta.okx_create_time_ms
+                    {
+                        deltas.push((create_ms - g_obs.wall_utc_ms) as f64);
+                    }
+                }
+                if let Some(stats) = compute_pairwise_from_deltas(
+                    geyser,
+                    okx,
+                    format!("{okx}[createTime] - {geyser}"),
+                    &deltas,
+                ) {
+                    okx_create_time_vs_geyser.push(stats);
+                }
+            }
+        }
+
+        let mut token_entries: Vec<(Instant, TokenArrivalRow)> = self
+            .per_mint
+            .iter()
+            .filter_map(|(mint, obs_map)| {
+                let (fastest_src, fastest_obs) = obs_map
+                    .iter()
+                    .min_by(|(s1, o1), (s2, o2)| {
+                        o1.instant.cmp(&o2.instant).then_with(|| s1.cmp(s2))
+                    })?;
+
+                let mut symbol: Option<String> = None;
+                let mut name: Option<String> = None;
+                let mut slot: Option<u64> = None;
+                let mut instruction: Option<String> = None;
+
+                for src in &self.sources {
+                    if let Some(obs) = obs_map.get(src) {
+                        if slot.is_none() {
+                            slot = obs.meta.slot;
+                        }
+                        if instruction.is_none() {
+                            instruction = obs.meta.instruction.clone();
+                        }
+                        if symbol.is_none() {
+                            symbol = obs.meta.symbol.clone();
+                        }
+                        if name.is_none() {
+                            name = obs.meta.name.clone();
+                        }
+                    }
+                }
+
+                let mut arrivals = Vec::new();
+                for src in &self.sources {
+                    if let Some(obs) = obs_map.get(src) {
+                        let delta_from_first_ms =
+                            signed_delta_ms(fastest_obs.instant, obs.instant).max(0.0);
+                        arrivals.push(TokenSourceArrival {
+                            source: src.clone(),
+                            observed_at: obs.wall_utc_rfc3339.clone(),
+                            delta_from_first_ms,
+                            is_fastest: obs.instant == fastest_obs.instant,
+                            okx_create_time_ms: obs.meta.okx_create_time_ms,
+                        });
+                    }
+                }
+
+                Some((
+                    fastest_obs.instant,
+                    TokenArrivalRow {
+                        mint: mint.clone(),
+                        symbol,
+                        name,
+                        slot,
+                        instruction,
+                        first_seen_at: fastest_obs.wall_utc_rfc3339.clone(),
+                        fastest_source: fastest_src.clone(),
+                        arrivals,
+                    },
+                ))
+            })
+            .collect();
+
+        token_entries.sort_by(|(t1, r1), (t2, r2)| t1.cmp(t2).then_with(|| r1.mint.cmp(&r2.mint)));
+        let tokens = token_entries.into_iter().map(|(_, row)| row).collect();
+
+        BenchmarkSummary {
+            generated_at: now_rfc3339_millis(),
+            elapsed_secs,
+            proxy_display: self.proxy_display.clone(),
+            total_unique_mints,
+            sources,
+            pairwise,
+            okx_create_time_vs_geyser,
+            tokens,
+        }
+    }
+}
+
+fn is_okx_source(source: &str) -> bool {
+    source.starts_with("okx:")
+}
+
+fn default_transport_label(source: &str) -> &'static str {
+    if is_okx_source(source) {
+        "okx-ws"
+    } else {
+        "yellowstone-grpc"
+    }
+}
+
+/// Signed monotonic delta `b - a` in milliseconds.
+///
+/// Positive means `a` arrived earlier than `b`.
+pub fn signed_delta_ms(a: Instant, b: Instant) -> f64 {
+    if b >= a {
+        b.duration_since(a).as_secs_f64() * 1000.0
+    } else {
+        -(a.duration_since(b).as_secs_f64() * 1000.0)
+    }
+}
+
+/// Nearest-rank percentile (`p` in `1..=100`) on a non-empty sorted slice.
+pub fn nearest_rank_percentile(sorted: &[f64], p: usize) -> f64 {
+    debug_assert!(!sorted.is_empty());
+    let n = sorted.len();
+    let idx = (p * n).div_ceil(100).saturating_sub(1).min(n - 1);
+    sorted[idx]
+}
+
+/// Compute nearest-rank latency statistics from signed deltas (`source_b - source_a` in ms).
+pub fn compute_pairwise_from_deltas(
+    source_a: &str,
+    source_b: &str,
+    label: String,
+    deltas: &[f64],
+) -> Option<PairwiseStats> {
+    if deltas.is_empty() {
+        return None;
+    }
+
+    let mut sorted = deltas.to_vec();
+    sorted.sort_by(|x, y| x.total_cmp(y));
+
+    let n = sorted.len();
+    let mut a_first = 0usize;
+    let mut b_first = 0usize;
+    let mut ties = 0usize;
+    let mut sum = 0.0f64;
+
+    for &d in &sorted {
+        sum += d;
+        if d > 0.0 {
+            a_first += 1;
+        } else if d < 0.0 {
+            b_first += 1;
+        } else {
+            ties += 1;
+        }
+    }
+
+    let nf = n as f64;
+    Some(PairwiseStats {
+        source_a: source_a.to_owned(),
+        source_b: source_b.to_owned(),
+        label,
+        n,
+        a_first,
+        b_first,
+        ties,
+        a_win_rate_pct: (a_first as f64 / nf) * 100.0,
+        b_win_rate_pct: (b_first as f64 / nf) * 100.0,
+        min_ms: sorted[0],
+        p25_ms: nearest_rank_percentile(&sorted, 25),
+        p50_ms: nearest_rank_percentile(&sorted, 50),
+        p75_ms: nearest_rank_percentile(&sorted, 75),
+        p90_ms: nearest_rank_percentile(&sorted, 90),
+        max_ms: sorted[n - 1],
+        avg_ms: sum / nf,
+    })
+}
+
+/// Format a [`BenchmarkSummary`] as readable Markdown / ASCII tables.
+pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "\n=== Speedtrench Latency Comparison Summary ({:.1}s, {} unique mints{}) ===",
+        summary.elapsed_secs,
+        summary.total_unique_mints,
+        summary
+            .proxy_display
+            .as_deref()
+            .map(|p| format!(", proxy: {p}"))
+            .unwrap_or_default()
+    );
+
+    let _ = writeln!(out, "\n### Per-Source Status, RTT & Coverage");
+    let _ = writeln!(
+        out,
+        "| Source | Transport | Status | Events | Seen | Unique | Missed | Coverage | RTT P50 (ms) |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for s in &summary.sources {
+        let rtt_text = s
+            .rtt_p50_ms
+            .map(|v| format!("{v:.1} (n={})", s.rtt_samples))
+            .unwrap_or_else(|| "—".to_owned());
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {:.1}% | {} |",
+            s.source,
+            s.transport,
+            s.status,
+            s.raw_events,
+            s.total_seen,
+            s.unique_only,
+            s.missed,
+            s.coverage_pct,
+            rtt_text
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "\n### Pairwise Arrival Latency (Monotonic Clock, B - A in ms; positive => A faster)"
+    );
+    if summary.pairwise.is_empty() {
+        let _ = writeln!(out, "_No overlapping mints observed across source pairs._");
+    } else {
+        write_pairwise_table(&mut out, &summary.pairwise);
+    }
+
+    if !summary.okx_create_time_vs_geyser.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n### OKX createTime vs Geyser Observation (Wall-Clock UTC, ms)"
+        );
+        write_pairwise_table(&mut out, &summary.okx_create_time_vs_geyser);
+    }
+
+    out
+}
+
+fn write_pairwise_table(out: &mut String, rows: &[PairwiseStats]) {
+    let _ = writeln!(
+        out,
+        "| Comparison (B - A) | N | A Faster | B Faster | Ties | Min | P25 | P50 | P75 | P90 | Max | Avg |"
+    );
+    let _ = writeln!(
+        out,
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for p in rows {
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} ({:.1}%) | {} ({:.1}%) | {} | {:+.1} | {:+.1} | {:+.1} | {:+.1} | {:+.1} | {:+.1} | {:+.1} |",
+            p.label,
+            p.n,
+            p.a_first,
+            p.a_win_rate_pct,
+            p.b_first,
+            p.b_win_rate_pct,
+            p.ties,
+            p.min_ms,
+            p.p25_ms,
+            p.p50_ms,
+            p.p75_ms,
+            p.p90_ms,
+            p.max_ms,
+            p.avg_ms,
+        );
+    }
+}
+
+pub fn write_summary_json(summary: &BenchmarkSummary, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(summary).context("failed to serialize summary JSON")?;
+    std::fs::write(path, json)
+        .with_context(|| format!("failed to write summary JSON to {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn nearest_rank_percentiles_match_definition() {
+        assert_eq!(nearest_rank_percentile(&[42.0], 25), 42.0);
+        assert_eq!(nearest_rank_percentile(&[42.0], 90), 42.0);
+
+        let four = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(nearest_rank_percentile(&four, 25), 10.0);
+        assert_eq!(nearest_rank_percentile(&four, 50), 20.0);
+        assert_eq!(nearest_rank_percentile(&four, 75), 30.0);
+        assert_eq!(nearest_rank_percentile(&four, 90), 40.0);
+
+        let ten = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(nearest_rank_percentile(&ten, 25), 3.0);
+        assert_eq!(nearest_rank_percentile(&ten, 50), 5.0);
+        assert_eq!(nearest_rank_percentile(&ten, 75), 8.0);
+        assert_eq!(nearest_rank_percentile(&ten, 90), 9.0);
+    }
+
+    #[test]
+    fn tracker_computes_pairwise_win_rates_missed_rtt_and_grace_filtering() {
+        let mut tracker = LatencyTracker::new(vec![
+            "geyser:pub".to_owned(),
+            "geyser:fast".to_owned(),
+            "okx:ipublic".to_owned(),
+        ]);
+
+        tracker.apply_telemetry(SourceTelemetryEvent::Status {
+            source: "geyser:pub".to_owned(),
+            transport: "solana-rpc-ws".to_owned(),
+            status: "connected".to_owned(),
+        });
+        tracker.apply_telemetry(SourceTelemetryEvent::RttMs {
+            source: "geyser:pub".to_owned(),
+            rtt_ms: 42.5,
+        });
+        tracker.apply_telemetry(SourceTelemetryEvent::RttMs {
+            source: "geyser:pub".to_owned(),
+            rtt_ms: 57.5,
+        });
+        tracker.apply_telemetry(SourceTelemetryEvent::RawEvent {
+            source: "geyser:pub".to_owned(),
+        });
+
+        let t0 = Instant::now();
+        let wall0 = 1_734_157_950_000i64;
+
+        let _ = tracker.record(
+            "geyser:fast",
+            "MintA",
+            t0,
+            wall0,
+            "2026-12-14T06:32:30.000Z".to_owned(),
+            ObservationMeta {
+                slot: Some(100),
+                instruction: Some("create_v2".to_owned()),
+                symbol: Some("AAA".to_owned()),
+                name: Some("Coin A".to_owned()),
+                ..Default::default()
+            },
+            true,
+        );
+        let outcome = tracker
+            .record(
+                "geyser:pub",
+                "MintA",
+                t0 + Duration::from_millis(100),
+                wall0 + 100,
+                "2026-12-14T06:32:30.100Z".to_owned(),
+                ObservationMeta::default(),
+                true,
+            )
+            .unwrap();
+        assert!(!outcome.is_first_overall);
+        assert_eq!(outcome.deltas_vs_existing.len(), 1);
+        assert!((outcome.deltas_vs_existing[0].delta_ms - 100.0).abs() < 0.01);
+
+        let _ = tracker.record(
+            "okx:ipublic",
+            "MintA",
+            t0 + Duration::from_millis(350),
+            wall0 + 350,
+            "2026-12-14T06:32:30.350Z".to_owned(),
+            ObservationMeta {
+                okx_create_time_ms: Some(wall0 + 50),
+                ..Default::default()
+            },
+            true,
+        );
+
+        let _ = tracker.record(
+            "geyser:pub",
+            "MintB",
+            t0 + Duration::from_millis(1000),
+            wall0 + 1000,
+            "2026-12-14T06:32:31.000Z".to_owned(),
+            ObservationMeta {
+                slot: Some(101),
+                symbol: Some("BBB".to_owned()),
+                ..Default::default()
+            },
+            true,
+        );
+        let _ = tracker.record(
+            "geyser:fast",
+            "MintB",
+            t0 + Duration::from_millis(1050),
+            wall0 + 1050,
+            "2026-12-14T06:32:31.050Z".to_owned(),
+            ObservationMeta::default(),
+            false,
+        );
+
+        let ignored = tracker.record(
+            "geyser:fast",
+            "MintC",
+            t0 + Duration::from_millis(2000),
+            wall0 + 2000,
+            "2026-12-14T06:32:32.000Z".to_owned(),
+            ObservationMeta::default(),
+            false,
+        );
+        assert!(ignored.is_none());
+
+        let summary = tracker.summarize();
+        assert_eq!(summary.total_unique_mints, 2);
+
+        let pub_src = summary
+            .sources
+            .iter()
+            .find(|s| s.source == "geyser:pub")
+            .unwrap();
+        assert_eq!(pub_src.transport, "solana-rpc-ws");
+        assert_eq!(pub_src.status, "connected");
+        assert_eq!(pub_src.raw_events, 1);
+        assert_eq!(pub_src.rtt_samples, 2);
+        assert!((pub_src.rtt_avg_ms.unwrap() - 50.0).abs() < 0.01);
+
+        let okx_src = summary
+            .sources
+            .iter()
+            .find(|s| s.source == "okx:ipublic")
+            .unwrap();
+        assert_eq!(okx_src.total_seen, 1);
+        assert_eq!(okx_src.missed, 1);
+        assert!((okx_src.coverage_pct - 50.0).abs() < 0.01);
+
+        let g_pair = summary
+            .pairwise
+            .iter()
+            .find(|p| p.label == "geyser:fast - geyser:pub")
+            .unwrap();
+        assert_eq!(g_pair.n, 2);
+        assert_eq!(g_pair.a_first, 1);
+        assert_eq!(g_pair.b_first, 1);
+
+        let o_fast = summary
+            .pairwise
+            .iter()
+            .find(|p| p.label == "okx:ipublic - geyser:fast")
+            .unwrap();
+        assert!((o_fast.p50_ms - 350.0).abs() < 0.01);
+
+        let ct_fast = summary
+            .okx_create_time_vs_geyser
+            .iter()
+            .find(|p| p.label == "okx:ipublic[createTime] - geyser:fast")
+            .unwrap();
+        assert!((ct_fast.p50_ms - 50.0).abs() < 0.01);
+
+        let md = format_summary_markdown(&summary);
+        assert!(md.contains("solana-rpc-ws"));
+        assert!(md.contains("geyser:fast - geyser:pub"));
+    }
+}

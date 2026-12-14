@@ -1,0 +1,69 @@
+pub mod geyser;
+pub mod okx;
+pub mod proxy;
+pub mod pump;
+pub mod report;
+pub mod stats;
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{BufWriter, Write},
+    path::Path,
+};
+
+use anyhow::{Context, Result};
+use chrono::{SecondsFormat, Utc};
+
+/// Ensure a default rustls CryptoProvider (`ring`) is installed once per process.
+///
+/// Both `tonic` (`tls-ring`) and `tokio-tungstenite` (`rustls-tls-webpki-roots`)
+/// use `rustls` 0.23; explicitly installing the `ring` provider avoids panics if
+/// multiple providers are linked in the dependency graph.
+pub fn init_crypto_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Current UTC wall-clock timestamp as `(unix_millis, rfc3339_millis_utc)`.
+pub fn now_utc() -> (i64, String) {
+    let now = Utc::now();
+    (
+        now.timestamp_millis(),
+        now.to_rfc3339_opts(SecondsFormat::Millis, true),
+    )
+}
+
+/// Current UTC wall-clock timestamp formatted as RFC3339 with millisecond precision (`...Z`).
+pub fn now_rfc3339_millis() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Buffered append-only JSONL file writer that creates parent directories on open.
+pub struct JsonlWriter {
+    writer: BufWriter<File>,
+}
+
+impl JsonlWriter {
+    pub fn open_append(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create log directory {}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .with_context(|| format!("failed to open log file {}", path.display()))?;
+        Ok(Self {
+            writer: BufWriter::new(file),
+        })
+    }
+
+    pub fn write_line(&mut self, line: &str) -> Result<()> {
+        writeln!(self.writer, "{line}")?;
+        self.writer.flush()?;
+        Ok(())
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "op": "subscribe",
+  "args": [
+    {
+      "channel": "dex-market-memepump-new-token",
+      "chainIndex": "501"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+[package]
+name = "speedtrench"
+version = "0.1.0"
+edition = "2024"
+default-run = "speedtrench"
+description = "Multi-Geyser Pump.fun create/create_v2 detector, OKX WebSocket logger, and single-clock latency benchmark"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bs58 = "0.5"
+chrono = { version = "0.4", features = ["clock"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dotenvy = "0.15"
+futures = "0.3"
+http = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "fs", "sync"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots", "tls-webpki-roots"] }
+tower = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+yellowstone-grpc-client = "17.0.0"
+yellowstone-grpc-proto = "14.0.1"

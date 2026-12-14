@@ -1,0 +1,8 @@
+/target
+/logs
+.git
+.env
+geysers.json
+*.html
+__pycache__
+*.pyc
