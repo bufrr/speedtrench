@@ -46,6 +46,129 @@ pub const GMGN_DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=
 pub const GMGN_DEFAULT_LAUNCHPAD_PLATFORMS: &[&str] = &["Pump.fun"];
 /// Default `quote_address_type` values used by GMGN's Solana trenches page.
 pub const GMGN_DEFAULT_QUOTE_ADDRESS_TYPES: &[i64] = &[4, 5, 3, 1, 13, 26, 0];
+/// GMGN's default BSC new-creation filters (captured from the trenches page).
+/// Override with `--launchpad-platform` / `--quote-address-type` when GMGN changes them.
+pub const GMGN_BSC_LAUNCHPAD_PLATFORMS: &[&str] = &[
+    "geniusfun",
+    "fourmeme",
+    "fourmeme_agent",
+    "openfour",
+    "credit_tax",
+    "binance_agent",
+    "cubepeg",
+    "likwid",
+    "goplus_creator",
+    "goplus_skills",
+    "tapeout",
+    "bn_fourmeme",
+    "four_xmode_agent",
+    "flap",
+    "flap_stocks",
+    "flap_pool_launch",
+    "flap_pve",
+    "flap_aioracle",
+    "floor",
+    "gang",
+    "cook",
+    "pangea",
+    "o1_rwa",
+    "o1",
+    "brew",
+    "stoxes_tax",
+    "stoxes",
+    "memecoinfun_v2",
+    "printr",
+    "cheesepad_launchpad",
+    "cheesepad_microsale",
+    "cheesepad_melt",
+    "clanker",
+    "lunafun",
+    "pool_uniswap",
+    "pool_pancake",
+    "pancake_v4_cl",
+    "pancake_v4_bin",
+    "pool_metric",
+    "pool_thena_v3",
+];
+pub const GMGN_BSC_QUOTE_ADDRESS_TYPES: &[i64] =
+    &[6, 7, 1, 19, 16, 8, 3, 9, 10, 2, 17, 18, 27, 26, 0];
+
+/// GMGN's default Robinhood new-creation filters (captured from the trenches page).
+pub const GMGN_ROBINHOOD_LAUNCHPAD_PLATFORMS: &[&str] = &[
+    "pons_v3",
+    "pons_v2",
+    "pons",
+    "longxyz",
+    "o1_rwa",
+    "o1",
+    "bankr",
+    "trench_tax",
+    "trench_v3_tax",
+    "trench_v3_tax_callout",
+    "trench",
+    "trench_v3",
+    "pools_trade_instant",
+    "flap",
+    "flap_stocks",
+    "flap_pve",
+    "pools_trade_cca",
+    "openfour",
+    "floor",
+    "standard_reserve",
+    "roostlaunch",
+    "pair_fund",
+    "pair_fund_v2",
+    "letscash",
+    "bags",
+    "bags_v3",
+    "pangea",
+    "lift",
+    "bowfun",
+    "varo",
+    "pools_fun",
+    "stonkbroker_v2",
+    "stonkbroker",
+    "dontblink",
+    "sentry",
+    "sushi",
+    "sushi_v2",
+    "circus",
+    "rally",
+    "orbofi",
+    "arrowfinance",
+    "motion",
+    "arenatrade",
+    "stoxes_tax",
+    "stoxes",
+    "lunch_v3",
+    "lunch_v4",
+    "lunch_pair_v3",
+    "lunch_pair_v4",
+    "holoworld",
+    "pewfun",
+    "livo",
+    "virtuals_v2",
+    "clanker",
+    "klik",
+    "printr",
+    "dyorswap",
+    "dyorfun_v3",
+    "apestore",
+    "noxa",
+    "noxafi",
+    "noxafi_v2",
+    "pool_uniswap_v2",
+    "pool_uniswap_v3",
+    "pool_uniswap_v4",
+    "pool_pancake",
+    "pool_sushiswap",
+    "pool_ramses_v2",
+    "pool_ramses_v3",
+    "pool_ramses_dlmm",
+    "pool_up",
+];
+pub const GMGN_ROBINHOOD_QUOTE_ADDRESS_TYPES: &[i64] = &[11, 20, 24, 12, 26, 0];
+
 pub const GMGN_DEFAULT_LIMIT: u32 = 60;
 pub const GMGN_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
@@ -174,17 +297,53 @@ pub struct GmgnTrenchesQuery {
 }
 
 impl GmgnTrenchesQuery {
-    pub fn sol_default() -> Self {
+    /// Default launchpad platforms for a chain. Unknown chains have no preset;
+    /// callers must supply `--launchpad-platform` explicitly.
+    pub fn chain_default_platforms(chain: &str) -> &'static [&'static str] {
+        match chain.to_ascii_lowercase().as_str() {
+            "sol" => GMGN_DEFAULT_LAUNCHPAD_PLATFORMS,
+            "bsc" => GMGN_BSC_LAUNCHPAD_PLATFORMS,
+            "robinhood" => GMGN_ROBINHOOD_LAUNCHPAD_PLATFORMS,
+            _ => &[],
+        }
+    }
+
+    /// Default `quote_address_type` values for a chain. Unknown chains have no
+    /// preset and must be supplied explicitly.
+    pub fn chain_default_quote_address_types(chain: &str) -> &'static [i64] {
+        match chain.to_ascii_lowercase().as_str() {
+            "sol" => GMGN_DEFAULT_QUOTE_ADDRESS_TYPES,
+            "bsc" => GMGN_BSC_QUOTE_ADDRESS_TYPES,
+            "robinhood" => GMGN_ROBINHOOD_QUOTE_ADDRESS_TYPES,
+            _ => &[],
+        }
+    }
+
+    pub fn has_chain_preset(chain: &str) -> bool {
+        matches!(
+            chain.to_ascii_lowercase().as_str(),
+            "sol" | "bsc" | "robinhood"
+        )
+    }
+
+    /// Build a query using the built-in filters for `chain`. Unknown chains get
+    /// empty filters and require explicit CLI values.
+    pub fn for_chain(chain: &str) -> Self {
+        let chain = chain.to_ascii_lowercase();
         Self {
-            chain: "sol".to_owned(),
+            chain: chain.clone(),
             limit: GMGN_DEFAULT_LIMIT,
-            launchpad_platforms: GMGN_DEFAULT_LAUNCHPAD_PLATFORMS
+            launchpad_platforms: Self::chain_default_platforms(&chain)
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
-            quote_address_types: GMGN_DEFAULT_QUOTE_ADDRESS_TYPES.to_vec(),
+            quote_address_types: Self::chain_default_quote_address_types(&chain).to_vec(),
             filters: Vec::new(),
         }
+    }
+
+    pub fn sol_default() -> Self {
+        Self::for_chain("sol")
     }
 
     /// The `new_creation` column query posted to `trenches_rank`.
@@ -1957,5 +2116,34 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event, "translation_update");
         assert_eq!(entries[0].source, "gmgn:sol");
+    }
+    #[test]
+    fn chain_presets_cover_bsc_and_robinhood() {
+        let bsc = GmgnTrenchesQuery::for_chain("BSC");
+        assert_eq!(bsc.chain, "bsc");
+        assert!(bsc.launchpad_platforms.iter().any(|p| p == "fourmeme"));
+        assert!(bsc.launchpad_platforms.iter().any(|p| p == "flap"));
+        assert_eq!(
+            bsc.quote_address_types,
+            vec![6, 7, 1, 19, 16, 8, 3, 9, 10, 2, 17, 18, 27, 26, 0]
+        );
+        assert!(GmgnTrenchesQuery::has_chain_preset("bsc"));
+
+        let robinhood = GmgnTrenchesQuery::for_chain("robinhood");
+        assert_eq!(robinhood.chain, "robinhood");
+        assert!(robinhood.launchpad_platforms.iter().any(|p| p == "pons_v3"));
+        assert!(
+            robinhood
+                .launchpad_platforms
+                .iter()
+                .any(|p| p == "pool_uniswap_v4")
+        );
+        assert_eq!(robinhood.quote_address_types, vec![11, 20, 24, 12, 26, 0]);
+        assert!(GmgnTrenchesQuery::has_chain_preset("robinhood"));
+
+        assert!(!GmgnTrenchesQuery::has_chain_preset("unknown-chain"));
+        let unknown = GmgnTrenchesQuery::for_chain("unknown-chain");
+        assert!(unknown.launchpad_platforms.is_empty());
+        assert!(unknown.quote_address_types.is_empty());
     }
 }

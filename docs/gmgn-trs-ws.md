@@ -6,7 +6,7 @@
 
 - `trs_ws` 上实际配置的数据频道是 `trenches_delta`（v1 链）和 `trs_delta`（v2 链）；直接订阅 `new_creation` 会返回 `unknown_channel`。
 - 不能只凭频道推送新币：需要先调用 `trenches_rank` HTTP 接口拿 `filter_id`、`version` 和初始代币列表，再按 `(filter_id, version)` 订阅。
-- Solana 新币查询必须带 `launchpad_platform`（如 `Pump.fun`）和 `quote_address_type`（如 `[4,5,3,1,13,26,0]`）；否则接口会返回空 `tokens` 和空 `version`，后续订阅不会收到数据。
+- 每条链的新币查询都必须带该链的 `launchpad_platform` 和 `quote_address_type`；Solana 默认是 `Pump.fun` / `[4,5,3,1,13,26,0]`，BSC 与 Robinhood 有内置预设（见第 7 节）。不带这些过滤条件时接口会返回空 `tokens` 和空 `version`，后续订阅不会收到数据。
 - 初始快照只作为基线；订阅后首次出现、且不在快照里的地址才作为新币输出。
 - GMGN 的翻译字段是 `ts_n` / `ts_s` / `ts_n_cn` / `ts_s_cn`（长字段名 `trans_name` / `trans_symbol` / `trans_name_zhcn` / `trans_symbol_zhcn`）。
 - 翻译通常不在新币首次出现的帧里，而是在之后的更新帧里到达。本仓库在收到翻译后会额外输出一条 `event:"translation_update"` 记录。
@@ -122,7 +122,7 @@ POST https://gmgn.ai/trs/api/v2/trenches_rank   # 仅部分链开启
 
 ### 2.1 为什么必须带 `launchpad_platform` 和 `quote_address_type`
 
-实测在 Solana 上：
+实测在 Solana 上（BSC / Robinhood 道理相同，只是平台和 quote 列表不同）：
 
 - 只传 `limit`，或者只传 `launchpad_platform` 而不传 `quote_address_type`，接口虽然返回 `code:0`，但 `tokens: []`、`version: ""`。
 - 同时传 `launchpad_platform` 和 `quote_address_type` 后，接口返回完整 `tokens` 和非空 `version`。
@@ -132,7 +132,7 @@ POST https://gmgn.ai/trs/api/v2/trenches_rank   # 仅部分链开启
 
 ## 3. WebSocket 订阅
 
-v1 链（Solana）使用 `trenches_delta`：
+v1 链（例如 Solana、BSC）使用 `trenches_delta`：
 
 ```json
 {
@@ -149,7 +149,7 @@ v1 链（Solana）使用 `trenches_delta`：
 }
 ```
 
-v2 链（例如 Robinhood）使用 `trs_delta`，`filter_id` 形如 `rb_nc_<16hex>`。当前实测 `trs/api/v2/trenches_rank` 对 Solana 返回“v2 not enabled for chain: sol”，所以 Solana 走 v1 + `trenches_delta`。
+v2 链（例如 Robinhood）使用 `trs_delta`，`filter_id` 形如 `rb_nc_<16hex>`。当前实测 `trs/api/v2/trenches_rank` 对 Solana/BSC 等返回“v2 not enabled for chain: ...”，这些链走 v1 + `trenches_delta`；Robinhood 走 v2 + `trs_delta`。
 
 订阅成功后的应答：
 
@@ -252,6 +252,8 @@ new_token          Stormy Otter / SOSTO
 translation_update 风暴水獭 / SOS代币
 ```
 
+`translation_update` 输出的是合并后的完整 token 状态：除了翻译字段，GMGN 在后续帧里补来的 `progress`、`market_cap`、`holder_count` 等字段也会一并出现在这条记录里。
+
 ### 5.3 `👍` 案例
 
 用户反馈的代币（`28qcT6n7wqTmsnfnJEc5WMXekdCeVtasDbMFqLbapump`）在 GMGN 原始数据中：
@@ -299,8 +301,9 @@ cargo build --release --locked
 
 常用参数：
 
-- `--launchpad-platform Pump.fun`（可重复或逗号分隔）
-- `--quote-address-type 4,5,3,1,13,26,0`
+- `--chain sol|bsc|robinhood`（默认 `sol`）
+- `--launchpad-platform`：可重复或逗号分隔；省略时按 `--chain` 使用内置预设（sol: `Pump.fun`；bsc: GMGN BSC 默认列表；robinhood: GMGN Robinhood 默认列表）
+- `--quote-address-type`：省略时同上（sol: `4,5,3,1,13,26,0`；bsc: `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0`；robinhood: `11,20,24,12,26,0`）
 - `--api auto|v1|v2`
 - `--limit 60`
 - `--proxy` / `SPEEDTRENCH_PROXY`
@@ -312,7 +315,35 @@ cargo build --release --locked
 jq -c 'select(.event=="translation_update")' logs/gmgn_ws.jsonl
 ```
 
-## 7. HTTP 访问与 Cloudflare
+## 7. 其他链（BSC / Robinhood）
+
+本仓库为 `sol`、`bsc`、`robinhood` 内置了 GMGN 战壕默认过滤预设。BSC 与 Robinhood 已用实时 WebSocket 验证过。
+
+| 链 | API / 频道 | filter_id | 默认 launchpad_platform | quote_address_type |
+| --- | --- | --- | --- | --- |
+| sol | v1 / `trenches_delta` | `sol_nc_*` | `Pump.fun` | `4,5,3,1,13,26,0` |
+| bsc | v1 / `trenches_delta` | `bsc_nc_*` | 40 个平台（`fourmeme`、`flap` 等） | `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0` |
+| robinhood | v2 / `trs_delta` | `rb_nc_*` | 71 个平台（`pons_v3`、`flap`、`pool_uniswap_v4` 等） | `11,20,24,12,26,0` |
+
+完整的内置平台列表见 `src/gmgn.rs` 中的 `GMGN_BSC_LAUNCHPAD_PLATFORMS` / `GMGN_ROBINHOOD_LAUNCHPAD_PLATFORMS`。这些列表来自 GMGN 战壕页面默认参数；GMGN 调整默认列表时可继续用 `--launchpad-platform` / `--quote-address-type` 覆盖。
+
+```bash
+# BSC：自动尝试 v2、回退 v1，并使用内置 BSC 过滤
+./target/release/gmgn_ws_logger --chain bsc --duration 60
+
+# Robinhood：自动使用 v2 / trs_delta 和内置 Robinhood 过滤
+./target/release/gmgn_ws_logger --chain robinhood --duration 60
+```
+
+实测结果：
+
+- BSC：`channel=trenches_delta`、`filter_id=bsc_nc_...`，返回 `chain:"bsc"` 的 EVM 地址；新币和翻译更新均可收到，`launchpad_platform` 例如 `flap`。
+- Robinhood：`channel=trs_delta`、`filter_id=rb_nc_...`，返回 `chain:"robinhood"` 的 EVM 地址；`launchpad_platform` 例如 `pons_v2`、`flap`，翻译字段同样会在后续帧到达。
+- 其他链没有内置预设：需要显式传 `--launchpad-platform` 和 `--quote-address-type`，否则工具会打印警告，接口也会返回空数据。
+
+`speedtrench` 也支持 `--gmgn-chain bsc|robinhood`，但它的 Geyser/OKX 源仍按 Solana 使用；跨链比较请使用 `gmgn_ws_logger`，或另外接入对应链的数据源。
+
+## 8. HTTP 访问与 Cloudflare
 
 GMGN 的 HTTP 接口有时会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403。本仓库的策略是：
 
@@ -322,16 +353,17 @@ GMGN 的 HTTP 接口有时会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 40
 
 如果 `curl` 也不可用，需要安装 curl 或使用可访问的网络/HTTP 代理。
 
-## 8. 已知限制
+## 9. 已知限制
 
 - 初始快照里的代币只作为基线，不会作为 `new_token` 输出。
 - 翻译是异步的，`new_token` 首次出现时可能没有中文；需要等待后续 `translation_update`。
 - 纯 emoji 或 GMGN 翻译服务未处理的代币可能永远没有 `_cn` 字段。
 - 长时间运行时，当前实现会为每个见过的地址保留状态用于去重和翻译合并；如果运行数天，需要额外做状态清理。
 - `trs/api/v2` 只对部分链开启；以接口返回为准，自动模式会先试 v2 再回退 v1。
+- 内置链预设目前覆盖 `sol` / `bsc` / `robinhood`；其他链需要显式提供平台和 quote 过滤条件。
 - 当前只处理 `new_creation` 列；`near_completion` / `completed` 的过滤和订阅逻辑尚未作为新币源接入。
 
-## 9. 相关文件
+## 10. 相关文件
 
 - [src/gmgn.rs](../src/gmgn.rs)：GMGN 协议、快照解析、订阅、心跳、翻译字段合并
 - [src/bin/gmgn_ws_logger.rs](../src/bin/gmgn_ws_logger.rs)：独立新币/翻译记录器

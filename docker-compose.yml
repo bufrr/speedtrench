@@ -101,8 +101,6 @@ services:
     environment:
       - RUST_LOG=${RUST_LOG:-info}
       - GMGN_CHAIN=${GMGN_CHAIN:-sol}
-      - GMGN_LAUNCHPAD_PLATFORMS=${GMGN_LAUNCHPAD_PLATFORMS:-Pump.fun}
-      - GMGN_QUOTE_ADDRESS_TYPES=${GMGN_QUOTE_ADDRESS_TYPES:-4,5,3,1,13,26,0}
       - GMGN_WS_URL=${GMGN_WS_URL:-}
       - GMGN_LOG_PATH=/app/logs/gmgn_ws.jsonl
       - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}

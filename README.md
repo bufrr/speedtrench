@@ -271,13 +271,30 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 
 默认配置与常用参数：
 
-- `--chain sol`：监控链；`--launchpad-platform Pump.fun`：平台过滤，可重复或逗号分隔。
-- `--quote-address-type 4,5,3,1,13,26,0`：GMGN 战壕新币列使用的一组报价类型；**Solana 新币查询必须带上它**。
+- `--chain sol`：监控链，可选 `sol`（默认）、`bsc`、`robinhood`；其他链需显式传过滤条件。
+- `--launchpad-platform` / `--quote-address-type`：省略时按 `--chain` 使用内置预设：
+  - `sol`：`Pump.fun` / `4,5,3,1,13,26,0`
+  - `bsc`：GMGN BSC 战壕默认平台列表（含 `fourmeme`、`flap` 等）/ `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0`
+  - `robinhood`：GMGN Robinhood 战壕默认平台列表（含 `pons_v3`、`flap`、`pool_uniswap_v4` 等）/ `11,20,24,12,26,0`
+
+  显式传入时覆盖预设；自定义其他链时这两项都需要提供，否则接口可能返回空 `tokens` / 空 `version`。
 - `--limit 60`：`new_creation` 初始快照数量。
-- `--api auto`：先尝试 `/trs/api/v2/trenches_rank`，不可用时回退 `/trs/api/v1/trenches_rank`。
+- `--api auto`：先尝试 `/trs/api/v2/trenches_rank`，不可用时回退 `/trs/api/v1/trenches_rank`。BSC 走 v1、Robinhood 走 v2。
 - `--ws-url` / `GMGN_WS_URL`：直接传入浏览器 DevTools 中复制的完整 `wss://ws.gmgn.ai/trs_ws?...` 地址（使用自己的 `device_id` / `tab_id` 等）。
 - `--proxy` / `SPEEDTRENCH_PROXY`：HTTP CONNECT 代理（同时作用于快照 HTTP 与 WebSocket）。
 - `--log-path`、`--no-log-file`、`--duration` 与 OKX 记录器一致。
+
+### 其他链（BSC / Robinhood）
+
+```bash
+# BSC：自动使用 v1 / trenches_delta 和内置 BSC 过滤
+./target/release/gmgn_ws_logger --chain bsc --duration 60
+
+# Robinhood：自动使用 v2 / trs_delta 和内置 Robinhood 过滤
+./target/release/gmgn_ws_logger --chain robinhood --duration 60
+```
+
+实测 BSC 返回 `bsc_nc_*`、Robinhood 返回 `rb_nc_*`，两者都能收到 `new_token` 与后续 `translation_update`。`speedtrench` 也支持 `--gmgn-chain bsc|robinhood`，但它的 Geyser/OKX 源是 Solana 的；如需跨链比较，请使用 `gmgn_ws_logger`，或接入对应链的其他数据源。
 
 ### 协议流程（与网页 Worker 一致）
 
@@ -346,6 +363,7 @@ cat ./logs/summary.json
    - `GRACE=8`：结束后的迟到配对宽限期（秒）
    - `OKX_MODE=public`：`public` | `private` | `both` | `none`
    - `GMGN_MODE=none`：`none` | `trenches`；设为 `trenches` 时基准测试会同时接入 GMGN 战壕 WS（详细参数见第 5 节）
+   - `GMGN_CHAIN=sol`：`sol` | `bsc` | `robinhood`；默认过滤按链自动选择，其他链需显式指定过滤参数
    - `SPEEDTRENCH_PROXY=http://host.docker.internal:7890`：可选 HTTP CONNECT 代理
 3. 重新运行 `docker compose up -d`（如需后台长期运行独立工具，使用 `docker compose --profile tools up -d pump_geyser_parser okx_ws_logger gmgn_ws_logger`）。
 
