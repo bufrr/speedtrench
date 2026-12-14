@@ -38,6 +38,26 @@ pub fn now_rfc3339_millis() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// Return trimmed `value` when non-empty, otherwise fall back to `default`.
+pub fn non_empty_or<'a>(value: &'a str, default: &'a str) -> &'a str {
+    let trimmed = value.trim();
+    if trimmed.is_empty() { default } else { trimmed }
+}
+
+/// Convert an optional raw string (e.g. from CLI/env) to `Option<PathBuf>`, treating
+/// empty or whitespace-only values as `None`.
+pub fn optional_non_empty_path(value: Option<&str>) -> Option<std::path::PathBuf> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Return trimmed non-empty `Option<&str>`, treating empty/whitespace values as `None`.
+pub fn optional_non_empty_str(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Buffered append-only JSONL file writer that creates parent directories on open.
 pub struct JsonlWriter {
     writer: BufWriter<File>,

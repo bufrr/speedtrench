@@ -15,12 +15,14 @@ use tracing_subscriber::EnvFilter;
 use speedtrench::{
     JsonlWriter,
     geyser::{
-        CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, resolve_geyser_endpoints,
-        run_geyser_stream,
+        CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, parse_commitment_or_default,
+        resolve_geyser_endpoints, run_geyser_stream,
     },
+    non_empty_or,
     okx::{
         OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream,
     },
+    optional_non_empty_path, optional_non_empty_str,
     proxy::mask_proxy_for_display,
     report::write_html_report,
     stats::{
@@ -31,6 +33,8 @@ use speedtrench::{
 
 const OKX_PRIVATE_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe.json");
 const OKX_PUBLIC_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe_public.json");
+const DEFAULT_GEYSER_LOG_PATH: &str = "logs/pump_geyser.jsonl";
+const DEFAULT_OKX_LOG_PATH: &str = "logs/okx_ws.jsonl";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OkxMode {
@@ -52,7 +56,7 @@ struct Cli {
 
     /// Path to multi-endpoint JSON config file (array of endpoint objects)
     #[arg(long, env = "GEYSER_CONFIG")]
-    config: Option<PathBuf>,
+    config: Option<String>,
 
     /// Single-endpoint fallback URL (supports https:// Yellowstone gRPC or wss:// Solana RPC logsSubscribe)
     #[arg(
@@ -72,8 +76,8 @@ struct Cli {
         short,
         long,
         env = "GEYSER_COMMITMENT",
-        value_enum,
-        default_value_t = CommitmentArg::Processed
+        default_value = "processed",
+        value_parser = parse_commitment_or_default
     )]
     commitment: CommitmentArg,
 
@@ -87,7 +91,7 @@ struct Cli {
 
     /// Override OKX subscribe JSON payload file (valid with --okx-mode public or private)
     #[arg(long)]
-    okx_subscribe_file: Option<PathBuf>,
+    okx_subscribe_file: Option<String>,
 
     /// Optional HTTP CONNECT proxy URL applied to both Geyser/RPC-WS and OKX WebSocket
     #[arg(long, env = "SPEEDTRENCH_PROXY")]
@@ -102,12 +106,12 @@ struct Cli {
     grace: u64,
 
     /// Path to append Geyser JSONL events (exact pump_geyser_parser format)
-    #[arg(long, default_value = "logs/pump_geyser.jsonl")]
-    geyser_log_path: PathBuf,
+    #[arg(long, default_value = DEFAULT_GEYSER_LOG_PATH)]
+    geyser_log_path: String,
 
     /// Path to append OKX WS JSONL frames (exact okx_ws_logger format)
-    #[arg(long, default_value = "logs/okx_ws.jsonl")]
-    okx_log_path: PathBuf,
+    #[arg(long, default_value = DEFAULT_OKX_LOG_PATH)]
+    okx_log_path: String,
 
     /// Optional path to export JSON summary
     #[arg(long)]
@@ -122,6 +126,40 @@ struct Cli {
     no_log_files: bool,
 }
 
+impl Cli {
+    fn effective_endpoint(&self) -> &str {
+        non_empty_or(&self.endpoint, DEFAULT_GEYSER_ENDPOINT)
+    }
+
+    fn effective_x_token(&self) -> Option<&str> {
+        optional_non_empty_str(self.x_token.as_deref())
+    }
+
+    fn effective_config(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.config.as_deref())
+    }
+
+    fn effective_proxy(&self) -> Option<String> {
+        optional_non_empty_str(self.proxy.as_deref()).map(str::to_owned)
+    }
+
+    fn effective_okx_ws_url(&self) -> Option<String> {
+        optional_non_empty_str(self.okx_ws_url.as_deref()).map(str::to_owned)
+    }
+
+    fn effective_okx_subscribe_file(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.okx_subscribe_file.as_deref())
+    }
+
+    fn effective_geyser_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.geyser_log_path, DEFAULT_GEYSER_LOG_PATH))
+    }
+
+    fn effective_okx_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.okx_log_path, DEFAULT_OKX_LOG_PATH))
+    }
+}
+
 enum UnifiedEvent {
     Geyser(ObservedGeyserEvent),
     Okx(OkxWsMessage),
@@ -134,15 +172,16 @@ struct OkxFeedSpec {
 }
 
 fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
-    if cli.okx_mode == OkxMode::Both
-        && (cli.okx_ws_url.is_some() || cli.okx_subscribe_file.is_some())
-    {
+    let okx_ws_url = cli.effective_okx_ws_url();
+    let okx_sub_file = cli.effective_okx_subscribe_file();
+
+    if cli.okx_mode == OkxMode::Both && (okx_ws_url.is_some() || okx_sub_file.is_some()) {
         bail!(
             "--okx-ws-url and --okx-subscribe-file cannot be used with --okx-mode both; choose --okx-mode public or private"
         );
     }
 
-    let custom_sub = match cli.okx_subscribe_file.as_deref() {
+    let custom_sub = match okx_sub_file.as_deref() {
         Some(path) => Some(
             std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read OKX subscribe file {}", path.display()))?,
@@ -154,18 +193,12 @@ fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
         OkxMode::None => Vec::new(),
         OkxMode::Public => vec![OkxFeedSpec {
             source_name: "okx:ipublic".to_owned(),
-            ws_url: cli
-                .okx_ws_url
-                .clone()
-                .unwrap_or_else(|| OKX_PUBLIC_WS_URL.to_owned()),
+            ws_url: okx_ws_url.unwrap_or_else(|| OKX_PUBLIC_WS_URL.to_owned()),
             subscribe_json: custom_sub.unwrap_or_else(|| OKX_PUBLIC_SUBSCRIBE_JSON.to_owned()),
         }],
         OkxMode::Private => vec![OkxFeedSpec {
             source_name: "okx:iprivate".to_owned(),
-            ws_url: cli
-                .okx_ws_url
-                .clone()
-                .unwrap_or_else(|| OKX_PRIVATE_WS_URL.to_owned()),
+            ws_url: okx_ws_url.unwrap_or_else(|| OKX_PRIVATE_WS_URL.to_owned()),
             subscribe_json: custom_sub.unwrap_or_else(|| OKX_PRIVATE_SUBSCRIBE_JSON.to_owned()),
         }],
         OkxMode::Both => vec![
@@ -207,14 +240,17 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+    let config_path = cli.effective_config();
+    let proxy = cli.effective_proxy();
+    let geyser_log_path = cli.effective_geyser_log_path();
+    let okx_log_path = cli.effective_okx_log_path();
 
-    let config_path = cli.config.as_deref().filter(|p| !p.as_os_str().is_empty());
     let endpoints = resolve_geyser_endpoints(
-        config_path,
+        config_path.as_deref(),
         &cli.geysers,
         env_endpoints.as_deref(),
-        &cli.endpoint,
-        cli.x_token.as_deref(),
+        cli.effective_endpoint(),
+        cli.effective_x_token(),
         cli.commitment,
     )?;
     let okx_feeds = build_okx_feeds(&cli)?;
@@ -231,22 +267,16 @@ async fn main() -> Result<()> {
     let mut geyser_writer = if cli.no_log_files {
         None
     } else {
-        Some(JsonlWriter::open_append(&cli.geyser_log_path)?)
+        Some(JsonlWriter::open_append(&geyser_log_path)?)
     };
     let mut okx_writer = if cli.no_log_files || okx_feeds.is_empty() {
         None
     } else {
-        Some(JsonlWriter::open_append(&cli.okx_log_path)?)
+        Some(JsonlWriter::open_append(&okx_log_path)?)
     };
 
     let mut tracker = LatencyTracker::new(initial_sources.clone());
-    tracker.set_proxy_display(
-        cli.proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(mask_proxy_for_display),
-    );
+    tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
     for ep in &endpoints {
         tracker.set_source_transport(&format!("geyser:{}", ep.name), ep.transport().as_str());
     }
@@ -262,7 +292,7 @@ async fn main() -> Result<()> {
         sources = ?initial_sources,
         duration_secs = cli.duration,
         grace_secs = cli.grace,
-        via_proxy = cli.proxy.is_some(),
+        via_proxy = proxy.is_some(),
         "starting speedtrench single-clock benchmark"
     );
 
@@ -270,7 +300,7 @@ async fn main() -> Result<()> {
 
     for ep in endpoints {
         let label = format!("geyser:{}", ep.name);
-        let proxy = cli.proxy.clone();
+        let proxy = proxy.clone();
         let rx = shutdown_rx.clone();
         let t_tx = Some(telemetry_tx.clone());
         let (g_tx, mut g_rx) = mpsc::unbounded_channel::<ObservedGeyserEvent>();
@@ -291,7 +321,7 @@ async fn main() -> Result<()> {
 
     for feed in okx_feeds {
         let label = feed.source_name.clone();
-        let proxy = cli.proxy.clone();
+        let proxy = proxy.clone();
         let rx = shutdown_rx.clone();
         let t_tx = Some(telemetry_tx.clone());
         let (o_tx, mut o_rx) = mpsc::unbounded_channel::<OkxWsMessage>();
@@ -547,5 +577,52 @@ fn process_event(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_handles_empty_optional_and_defaulted_values_cleanly() {
+        let cli = Cli::try_parse_from([
+            "speedtrench",
+            "--config",
+            "",
+            "--endpoint",
+            "",
+            "--x-token",
+            "",
+            "--commitment",
+            "",
+            "--okx-ws-url",
+            "",
+            "--okx-subscribe-file",
+            "",
+            "--proxy",
+            "",
+            "--geyser-log-path",
+            "",
+            "--okx-log-path",
+            "",
+        ])
+        .expect("empty CLI/env strings should not fail clap parsing");
+
+        assert_eq!(cli.effective_config(), None);
+        assert_eq!(cli.effective_endpoint(), DEFAULT_GEYSER_ENDPOINT);
+        assert_eq!(cli.effective_x_token(), None);
+        assert_eq!(cli.commitment, CommitmentArg::Processed);
+        assert_eq!(cli.effective_okx_ws_url(), None);
+        assert_eq!(cli.effective_okx_subscribe_file(), None);
+        assert_eq!(cli.effective_proxy(), None);
+        assert_eq!(
+            cli.effective_geyser_log_path(),
+            PathBuf::from(DEFAULT_GEYSER_LOG_PATH)
+        );
+        assert_eq!(
+            cli.effective_okx_log_path(),
+            PathBuf::from(DEFAULT_OKX_LOG_PATH)
+        );
     }
 }

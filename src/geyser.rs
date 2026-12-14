@@ -113,6 +113,17 @@ impl From<CommitmentArg> for CommitmentLevel {
     }
 }
 
+/// Clap `value_parser` for `CommitmentArg` that treats empty/whitespace env values
+/// (e.g. `GEYSER_COMMITMENT=""` from Docker Compose) as the default (`processed`).
+pub fn parse_commitment_or_default(raw: &str) -> std::result::Result<CommitmentArg, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(CommitmentArg::Processed)
+    } else {
+        trimmed.parse::<CommitmentArg>().map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeyserEndpointConfig {
     pub name: String,

@@ -5,15 +5,15 @@
 # ------------------------------------------------------------------------------
 FROM rust:1-slim-bookworm AS builder
 
-# Minimal native toolchain for `ring` and `zstd-sys` (TLS uses pure rustls; no OpenSSL;
-# yellowstone-grpc-proto bundles its own vendored protoc binary).
+# Native toolchain for `ring` and `zstd-sys` across amd64 & arm64
+# (TLS uses pure rustls — no OpenSSL; yellowstone-grpc-proto bundles vendored protoc).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/speedtrench
 
-# Cache dependency compilation layer before copying application source.
+# Cache third-party dependency compilation layer before copying application source.
 COPY Cargo.toml Cargo.lock okx_subscribe.json okx_subscribe_public.json ./
 RUN mkdir -p src/bin \
     && printf 'pub fn _dummy() {}\n' > src/lib.rs \
@@ -21,30 +21,25 @@ RUN mkdir -p src/bin \
     && printf 'fn main() {}\n' > src/bin/pump_geyser_parser.rs \
     && printf 'fn main() {}\n' > src/bin/okx_ws_logger.rs \
     && cargo build --release --locked --bins \
-    && rm -rf src \
-       target/release/speedtrench \
-       target/release/pump_geyser_parser \
-       target/release/okx_ws_logger \
-       target/release/deps/speedtrench* \
-       target/release/deps/libspeedtrench* \
-       target/release/deps/pump_geyser_parser* \
-       target/release/deps/okx_ws_logger* \
-       target/release/.fingerprint/speedtrench*
+    && rm -rf src
 
-# Build the real release binaries.
+# Build the real release binaries and verify none of them are dummy stubs.
 COPY src ./src
-RUN cargo build --release --locked --bins
+RUN touch src/lib.rs src/bin/*.rs \
+    && cargo clean -p speedtrench --release \
+    && cargo build --release --locked --bins \
+    && target/release/speedtrench --help | grep -q -- '--geyser' \
+    && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
+    && target/release/okx_ws_logger --help | grep -q -- '--ws-url'
 
 # ------------------------------------------------------------------------------
-# Stage 2: Minimal Non-Root Runtime
+# Stage 2: Minimal Runtime
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system speedtrench \
-    && useradd --system --gid speedtrench --create-home --home-dir /home/speedtrench speedtrench
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -54,10 +49,7 @@ COPY --from=builder /usr/src/speedtrench/target/release/okx_ws_logger /usr/local
 
 COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json ./
 
-RUN mkdir -p /app/logs \
-    && chown -R speedtrench:speedtrench /app
-
-USER speedtrench
+RUN mkdir -p /app/logs
 
 ENTRYPOINT ["speedtrench"]
 CMD ["--help"]

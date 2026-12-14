@@ -11,8 +11,9 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
-    JsonlWriter,
+    JsonlWriter, non_empty_or,
     okx::{OKX_PRIVATE_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
+    optional_non_empty_path, optional_non_empty_str,
 };
 
 const WS_URL: &str = OKX_PRIVATE_WS_URL;
@@ -31,11 +32,11 @@ struct Cli {
 
     /// Optional JSON file overriding the built-in okx_subscribe.json payload
     #[arg(long, env = "OKX_SUBSCRIBE_FILE")]
-    subscribe_file: Option<PathBuf>,
+    subscribe_file: Option<String>,
 
     /// Path to append JSONL WebSocket frames
     #[arg(long, env = "OKX_LOG_PATH", default_value = LOG_PATH)]
-    log_path: PathBuf,
+    log_path: String,
 
     /// Disable writing frames to --log-path (still writes JSONL to stdout)
     #[arg(long, default_value_t = false)]
@@ -50,6 +51,24 @@ struct Cli {
     duration: Option<u64>,
 }
 
+impl Cli {
+    fn effective_ws_url(&self) -> String {
+        non_empty_or(&self.ws_url, WS_URL).to_owned()
+    }
+
+    fn effective_subscribe_file(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.subscribe_file.as_deref())
+    }
+
+    fn effective_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.log_path, LOG_PATH))
+    }
+
+    fn effective_proxy(&self) -> Option<String> {
+        optional_non_empty_str(self.proxy.as_deref()).map(str::to_owned)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
@@ -62,8 +81,12 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let subscribe_file = cli.effective_subscribe_file();
+    let log_path = cli.effective_log_path();
+    let ws_url = cli.effective_ws_url();
+    let proxy = cli.effective_proxy();
 
-    let subscribe_json = match cli.subscribe_file.as_deref() {
+    let subscribe_json = match subscribe_file.as_deref() {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("failed to read subscribe file {}", path.display()))?,
         None => SUBSCRIPTION_JSON.to_owned(),
@@ -76,7 +99,7 @@ async fn main() -> Result<()> {
     let mut log_writer = if cli.no_log_file {
         None
     } else {
-        Some(JsonlWriter::open_append(&cli.log_path)?)
+        Some(JsonlWriter::open_append(&log_path)?)
     };
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<OkxWsMessage>();
@@ -84,9 +107,9 @@ async fn main() -> Result<()> {
 
     let worker = tokio::spawn(run_okx_ws_stream(
         "okx:ws".to_owned(),
-        cli.ws_url,
+        ws_url,
         subscribe_json,
-        cli.proxy,
+        proxy,
         msg_tx,
         None,
         shutdown_rx,
@@ -163,5 +186,26 @@ mod tests {
             payload["args"][0]["channel"],
             "dex-market-meme-token-private"
         );
+    }
+
+    #[test]
+    fn cli_handles_empty_optional_and_defaulted_values_cleanly() {
+        let cli = Cli::try_parse_from([
+            "okx_ws_logger",
+            "--ws-url",
+            "",
+            "--subscribe-file",
+            "",
+            "--log-path",
+            "",
+            "--proxy",
+            "",
+        ])
+        .expect("empty CLI/env strings should not fail clap parsing");
+
+        assert_eq!(cli.effective_ws_url(), WS_URL);
+        assert_eq!(cli.effective_subscribe_file(), None);
+        assert_eq!(cli.effective_log_path(), PathBuf::from(LOG_PATH));
+        assert_eq!(cli.effective_proxy(), None);
     }
 }

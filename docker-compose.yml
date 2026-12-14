@@ -2,29 +2,32 @@ services:
   # ----------------------------------------------------------------------------
   # Unified single-clock benchmark: multi-Geyser / Solana RPC WS vs OKX WS
   #
-  # Default command runs a zero-token 60s benchmark (PublicNode RPC WS vs OKX
-  # public memepump channel) and writes ./logs/summary.json + ./logs/report.html.
+  # Works out of the box with `docker compose up`: runs a zero-token 60s
+  # benchmark (PublicNode RPC WS vs OKX public memepump channel) and writes
+  # ./logs/summary.json + ./logs/report.html.
   #
   # For custom multi-Geyser benchmarks:
   #   1. Copy geysers.example.json -> geysers.json and .env.example -> .env
-  #   2. Put your GEYSER_X_TOKEN_<NAME> and optional SPEEDTRENCH_PROXY in .env
-  #   3. Uncomment the ./geysers.json volume mount below and set
-  #      `GEYSER_CONFIG=/app/geysers.json` in .env (or pass `--config /app/geysers.json`).
+  #   2. Set GEYSER_CONFIG=/app/geysers.json, GEYSER_X_TOKEN_<NAME>, and
+  #      optional SPEEDTRENCH_PROXY in .env
+  #   3. Uncomment `env_file: [.env]` (to load arbitrary GEYSER_X_TOKEN_<NAME>
+  #      keys into the container) and the `./geysers.json:/app/geysers.json:ro`
+  #      volume mount below, then run `docker compose up`.
   # ----------------------------------------------------------------------------
   speedtrench:
     build: .
     image: speedtrench:latest
-    env_file:
-      - path: .env
-        required: false
+    # Uncomment after creating .env to pass arbitrary GEYSER_X_TOKEN_<NAME> vars:
+    # env_file:
+    #   - .env
     environment:
       - RUST_LOG=${RUST_LOG:-info}
-      - GEYSER_CONFIG
-      - GEYSER_ENDPOINTS
       - GEYSER_ENDPOINT=${GEYSER_ENDPOINT:-wss://solana-rpc.publicnode.com}
-      - GEYSER_X_TOKEN
-      - GEYSER_COMMITMENT
-      - SPEEDTRENCH_PROXY
+      - GEYSER_CONFIG=${GEYSER_CONFIG:-}
+      - GEYSER_ENDPOINTS=${GEYSER_ENDPOINTS:-}
+      - GEYSER_X_TOKEN=${GEYSER_X_TOKEN:-}
+      - GEYSER_COMMITMENT=${GEYSER_COMMITMENT:-processed}
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
     volumes:
       - ./logs:/app/logs
       # Uncomment to mount a local multi-endpoint config file:
@@ -49,17 +52,16 @@ services:
     image: speedtrench:latest
     profiles: ["tools"]
     entrypoint: ["pump_geyser_parser"]
-    env_file:
-      - path: .env
-        required: false
+    # env_file:
+    #   - .env
     environment:
       - RUST_LOG=${RUST_LOG:-info}
-      - GEYSER_CONFIG
-      - GEYSER_ENDPOINTS
-      - GEYSER_ENDPOINT
-      - GEYSER_X_TOKEN
-      - GEYSER_COMMITMENT
-      - SPEEDTRENCH_PROXY
+      - GEYSER_ENDPOINT=${GEYSER_ENDPOINT:-wss://solana-rpc.publicnode.com}
+      - GEYSER_CONFIG=${GEYSER_CONFIG:-}
+      - GEYSER_ENDPOINTS=${GEYSER_ENDPOINTS:-}
+      - GEYSER_X_TOKEN=${GEYSER_X_TOKEN:-}
+      - GEYSER_COMMITMENT=${GEYSER_COMMITMENT:-processed}
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
       - PUMP_GEYSER_LOG_PATH=/app/logs/pump_geyser.jsonl
     volumes:
       - ./logs:/app/logs
@@ -77,15 +79,14 @@ services:
     image: speedtrench:latest
     profiles: ["tools"]
     entrypoint: ["okx_ws_logger"]
-    env_file:
-      - path: .env
-        required: false
+    # env_file:
+    #   - .env
     environment:
       - RUST_LOG=${RUST_LOG:-info}
-      - OKX_WS_URL
-      - OKX_SUBSCRIBE_FILE
+      - OKX_WS_URL=${OKX_WS_URL:-}
+      - OKX_SUBSCRIBE_FILE=${OKX_SUBSCRIBE_FILE:-}
       - OKX_LOG_PATH=/app/logs/okx_ws.jsonl
-      - SPEEDTRENCH_PROXY
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
     volumes:
       - ./logs:/app/logs
     command:

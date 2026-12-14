@@ -16,9 +16,10 @@ use tracing_subscriber::EnvFilter;
 use speedtrench::{
     JsonlWriter,
     geyser::{
-        CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, resolve_geyser_endpoints,
-        run_geyser_stream,
+        CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, parse_commitment_or_default,
+        resolve_geyser_endpoints, run_geyser_stream,
     },
+    non_empty_or, optional_non_empty_path, optional_non_empty_str,
     proxy::mask_proxy_for_display,
     report::write_html_report,
     stats::{
@@ -26,6 +27,8 @@ use speedtrench::{
         write_summary_json,
     },
 };
+
+const DEFAULT_LOG_PATH: &str = "logs/pump_geyser.jsonl";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -52,15 +55,15 @@ struct Cli {
 
     /// Path to multi-endpoint JSON config file (array of endpoint objects)
     #[arg(long, env = "GEYSER_CONFIG")]
-    config: Option<PathBuf>,
+    config: Option<String>,
 
     /// Subscription commitment level (default: processed for lowest latency)
     #[arg(
         short,
         long,
         env = "GEYSER_COMMITMENT",
-        value_enum,
-        default_value_t = CommitmentArg::Processed
+        default_value = "processed",
+        value_parser = parse_commitment_or_default
     )]
     commitment: CommitmentArg,
 
@@ -69,8 +72,8 @@ struct Cli {
     proxy: Option<String>,
 
     /// Path to append JSONL Pump.fun events
-    #[arg(long, env = "PUMP_GEYSER_LOG_PATH", default_value = "logs/pump_geyser.jsonl")]
-    log_path: PathBuf,
+    #[arg(long, env = "PUMP_GEYSER_LOG_PATH", default_value = DEFAULT_LOG_PATH)]
+    log_path: String,
 
     /// Disable writing events to --log-path (still writes JSONL to stdout)
     #[arg(long, default_value_t = false)]
@@ -89,6 +92,28 @@ struct Cli {
     html_out: Option<PathBuf>,
 }
 
+impl Cli {
+    fn effective_endpoint(&self) -> &str {
+        non_empty_or(&self.endpoint, DEFAULT_GEYSER_ENDPOINT)
+    }
+
+    fn effective_x_token(&self) -> Option<&str> {
+        optional_non_empty_str(self.x_token.as_deref())
+    }
+
+    fn effective_config(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.config.as_deref())
+    }
+
+    fn effective_proxy(&self) -> Option<String> {
+        optional_non_empty_str(self.proxy.as_deref()).map(str::to_owned)
+    }
+
+    fn effective_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.log_path, DEFAULT_LOG_PATH))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
@@ -102,14 +127,16 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+    let config_path = cli.effective_config();
+    let proxy = cli.effective_proxy();
+    let log_path = cli.effective_log_path();
 
-    let config_path = cli.config.as_deref().filter(|p| !p.as_os_str().is_empty());
     let endpoints = resolve_geyser_endpoints(
-        config_path,
+        config_path.as_deref(),
         &cli.geysers,
         env_endpoints.as_deref(),
-        &cli.endpoint,
-        cli.x_token.as_deref(),
+        cli.effective_endpoint(),
+        cli.effective_x_token(),
         cli.commitment,
     )?;
 
@@ -122,17 +149,11 @@ async fn main() -> Result<()> {
     let mut log_writer = if cli.no_log_file {
         None
     } else {
-        Some(JsonlWriter::open_append(&cli.log_path)?)
+        Some(JsonlWriter::open_append(&log_path)?)
     };
 
     let mut tracker = LatencyTracker::new(source_labels.clone());
-    tracker.set_proxy_display(
-        cli.proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(mask_proxy_for_display),
-    );
+    tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
     for (ep, label) in endpoints.iter().zip(source_labels.iter()) {
         tracker.set_source_transport(label, ep.transport().as_str());
     }
@@ -143,7 +164,7 @@ async fn main() -> Result<()> {
 
     let mut workers = JoinSet::new();
     for (ep, label) in endpoints.into_iter().zip(source_labels.into_iter()) {
-        let proxy = cli.proxy.clone();
+        let proxy = proxy.clone();
         let tx = event_tx.clone();
         let t_tx = Some(telemetry_tx.clone());
         let rx = shutdown_rx.clone();
@@ -302,5 +323,37 @@ fn handle_event(
             obs.source_name,
             parts.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_handles_empty_optional_and_defaulted_values_cleanly() {
+        let cli = Cli::try_parse_from([
+            "pump_geyser_parser",
+            "--endpoint",
+            "",
+            "--x-token",
+            "",
+            "--config",
+            "",
+            "--commitment",
+            "",
+            "--proxy",
+            "",
+            "--log-path",
+            "",
+        ])
+        .expect("empty CLI/env strings should not fail clap parsing");
+
+        assert_eq!(cli.effective_endpoint(), DEFAULT_GEYSER_ENDPOINT);
+        assert_eq!(cli.effective_x_token(), None);
+        assert_eq!(cli.effective_config(), None);
+        assert_eq!(cli.commitment, CommitmentArg::Processed);
+        assert_eq!(cli.effective_proxy(), None);
+        assert_eq!(cli.effective_log_path(), PathBuf::from(DEFAULT_LOG_PATH));
     }
 }

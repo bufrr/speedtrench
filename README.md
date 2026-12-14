@@ -21,7 +21,7 @@
 | `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器 |
 | `pump_geyser.py` | `pump_geyser.py` | 零依赖 Python 备用脚本 |
 | 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`.env.example` | OKX 订阅负载与多节点示例配置（不含任何真实密钥） |
-| 容器化配置 | `Dockerfile`、`docker-compose.yml`、`.dockerignore` | 多阶段构建镜像与一键编排（非 root 运行） |
+| 容器化配置 | `Dockerfile`、`docker-compose.yml`、`.dockerignore` | 多阶段构建镜像与一键编排 |
 
 ---
 
@@ -223,20 +223,22 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 
 ## 5. Docker / Docker Compose 快速运行
 
-仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建 → `debian:bookworm-slim` 非 root 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger` 三个二进制）与 `docker-compose.yml`：
+仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger` 三个二进制）与 `docker-compose.yml`：
 
 ```bash
-# 1. 构建镜像
-docker compose build
+# 1. 零前置配置一键运行 60s 实时对比测试（PublicNode RPC WS vs OKX 公开通道）
+#    结束后自动在宿主机 ./logs/ 生成 report.html 与 summary.json
+docker compose up --build
 
-# 2. 零 Token 一键运行 60s 实时对比测试，并在宿主 ./logs/ 生成 report.html 与 summary.json
-mkdir -p logs
-docker compose run --rm speedtrench
-
-# 3. 挂载自定义多节点 geysers.json，并通过 .env 或环境变量传入 Token 与 HTTP CONNECT 代理
+# 2. 挂载自定义多节点 geysers.json，并通过 .env 传入 Token 与可选 HTTP CONNECT 代理
 cp geysers.example.json geysers.json
 cp .env.example .env
-# 在 .env 中填入 GEYSER_X_TOKEN_<NAME> 与可选 SPEEDTRENCH_PROXY=http://host:port
+# 在 .env 中设置 GEYSER_CONFIG=/app/geysers.json、GEYSER_X_TOKEN_<NAME> 与可选 SPEEDTRENCH_PROXY=http://host:port
+# 如需在容器内加载 .env 中的自定义 GEYSER_X_TOKEN_<NAME>，取消 docker-compose.yml 中
+# `env_file: [.env]` 与 `./geysers.json:/app/geysers.json:ro` 的注释，再运行：
+docker compose up
+
+# 或直接用命令行临时覆盖参数与代理：
 SPEEDTRENCH_PROXY="http://host.docker.internal:7890" \
 docker compose run --rm \
   -v "$(pwd)/geysers.json:/app/geysers.json:ro" \
@@ -248,11 +250,11 @@ docker compose run --rm \
   --summary-out /app/logs/summary.json \
   --html-out /app/logs/report.html
 
-# 4. 如需长期后台运行独立的 pump_geyser_parser 或 okx_ws_logger（位于 tools profile）
+# 3. 长期后台运行独立的 pump_geyser_parser 或 okx_ws_logger（位于 tools profile）
 docker compose --profile tools up -d pump_geyser_parser okx_ws_logger
 ```
 
-> 提示：若在 Linux 宿主机遇到 `./logs` 挂载目录写权限问题，可为 `docker compose run` 附加 `--user "$(id -u):$(id -g)"` 或确保 `./logs` 对容器内非 root 用户可写。
+> 提示：如需以特定宿主机 UID/GID 运行容器，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中设置 `user:`。
 
 ---
 
