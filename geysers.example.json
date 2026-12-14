@@ -2,18 +2,21 @@
   {
     "name": "publicnode_ws",
     "endpoint": "wss://solana-rpc.publicnode.com",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": true
   },
   {
     "name": "publicnode_grpc",
     "endpoint": "https://solana-yellowstone-grpc.publicnode.com:443",
     "x_token_env": "GEYSER_X_TOKEN_PUBLICNODE_GRPC",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": false
   },
   {
     "name": "provider_b",
     "endpoint": "https://your-geyser-b.example.com:443",
     "x_token_env": "GEYSER_X_TOKEN_PROVIDER_B",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": false
   }
 ]

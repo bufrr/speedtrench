@@ -124,6 +124,10 @@ pub fn parse_commitment_or_default(raw: &str) -> std::result::Result<CommitmentA
     }
 }
 
+const fn default_enabled_true() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeyserEndpointConfig {
     pub name: String,
@@ -134,6 +138,8 @@ pub struct GeyserEndpointConfig {
     pub x_token_env: Option<String>,
     #[serde(default)]
     pub commitment: CommitmentArg,
+    #[serde(default = "default_enabled_true")]
+    pub enabled: bool,
 }
 
 impl fmt::Debug for GeyserEndpointConfig {
@@ -144,6 +150,7 @@ impl fmt::Debug for GeyserEndpointConfig {
             .field("x_token", &self.x_token.as_ref().map(|_| "<redacted>"))
             .field("x_token_env", &self.x_token_env)
             .field("commitment", &self.commitment)
+            .field("enabled", &self.enabled)
             .finish()
     }
 }
@@ -296,24 +303,36 @@ pub fn parse_geyser_spec(
         x_token,
         x_token_env,
         commitment: default_commitment,
+        enabled: true,
     };
     cfg.validate()?;
     Ok(cfg)
 }
 
-/// Load a JSON array of [`GeyserEndpointConfig`] from disk.
+/// Load a JSON array of [`GeyserEndpointConfig`] from disk, filtering out entries
+/// where `"enabled": false`.
 pub fn load_geyser_config_file(path: &Path) -> Result<Vec<GeyserEndpointConfig>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read geyser config file {}", path.display()))?;
-    let endpoints: Vec<GeyserEndpointConfig> = serde_json::from_str(&raw)
-        .with_context(|| format!("failed to parse JSON array in {}", path.display()))?;
-    if endpoints.is_empty() {
-        bail!("geyser config file {} contains no endpoints", path.display());
-    }
-    for ep in &endpoints {
+    parse_geyser_config_json(&raw, &path.display().to_string())
+}
+
+fn parse_geyser_config_json(raw: &str, label: &str) -> Result<Vec<GeyserEndpointConfig>> {
+    let all: Vec<GeyserEndpointConfig> =
+        serde_json::from_str(raw).with_context(|| format!("failed to parse JSON array in {label}"))?;
+    let mut enabled = Vec::with_capacity(all.len());
+    for ep in all {
+        if !ep.enabled {
+            info!(name = %ep.name, "skipping disabled endpoint in config file");
+            continue;
+        }
         ep.validate()?;
+        enabled.push(ep);
     }
-    Ok(endpoints)
+    if enabled.is_empty() {
+        bail!("geyser config file {label} contains no enabled endpoints");
+    }
+    Ok(enabled)
 }
 
 /// Resolve 1..N endpoints from `--config`, repeatable `--geyser`, `GEYSER_ENDPOINTS`,
@@ -360,6 +379,7 @@ pub fn resolve_geyser_endpoints(
             x_token,
             x_token_env: Some("GEYSER_X_TOKEN".to_owned()),
             commitment: default_commitment,
+            enabled: true,
         };
         cfg.validate()?;
         endpoints.push(cfg);
@@ -1222,8 +1242,29 @@ mod tests {
     fn loads_geysers_example_json_file() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("geysers.example.json");
         let list = load_geyser_config_file(&path).unwrap();
-        assert!(list.len() >= 2);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "publicnode_ws");
+        assert_eq!(list[0].transport(), EndpointTransport::SolanaRpcWs);
+        assert!(list[0].enabled);
         assert!(list.iter().all(|ep| ep.x_token.is_none()));
+    }
+
+    #[test]
+    fn skips_disabled_endpoints_and_defaults_omitted_enabled_to_true() {
+        let raw = r#"[
+            { "name": "implicit_on", "endpoint": "wss://solana-rpc.publicnode.com" },
+            { "name": "explicit_on", "endpoint": "https://a.example.com:443", "enabled": true },
+            { "name": "disabled_entry", "endpoint": "https://disabled.example.com:443", "enabled": false }
+        ]"#;
+        let list = parse_geyser_config_json(raw, "inline.json").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "implicit_on");
+        assert_eq!(list[1].name, "explicit_on");
+
+        let all_disabled = r#"[
+            { "name": "off", "endpoint": "https://disabled.example.com:443", "enabled": false }
+        ]"#;
+        assert!(parse_geyser_config_json(all_disabled, "off.json").is_err());
     }
 
     #[test]

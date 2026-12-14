@@ -58,6 +58,31 @@ pub fn optional_non_empty_str(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// Wait until either `SIGINT` (Ctrl+C) or Unix `SIGTERM` (e.g. `docker compose stop`) arrives.
+///
+/// Pin this future once outside event loops so signal handlers are registered only once.
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Buffered append-only JSONL file writer that creates parent directories on open.
 pub struct JsonlWriter {
     writer: BufWriter<File>,

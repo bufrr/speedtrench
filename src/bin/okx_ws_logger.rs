@@ -13,7 +13,7 @@ use tracing_subscriber::EnvFilter;
 use speedtrench::{
     JsonlWriter, non_empty_or,
     okx::{OKX_PRIVATE_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
-    optional_non_empty_path, optional_non_empty_str,
+    optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
 };
 
 const WS_URL: &str = OKX_PRIVATE_WS_URL;
@@ -124,11 +124,14 @@ async fn main() -> Result<()> {
     };
     tokio::pin!(sleep_fut);
 
+    let shutdown_sig = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_sig);
+
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
-                info!("received Ctrl+C; stopping OKX WebSocket logger...");
+            _ = &mut shutdown_sig => {
+                info!("received shutdown signal (SIGINT/SIGTERM); stopping OKX WebSocket logger...");
                 let _ = shutdown_tx.send(true);
                 break;
             }

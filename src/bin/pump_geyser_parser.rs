@@ -19,7 +19,7 @@ use speedtrench::{
         CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, parse_commitment_or_default,
         resolve_geyser_endpoints, run_geyser_stream,
     },
-    non_empty_or, optional_non_empty_path, optional_non_empty_str,
+    non_empty_or, optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
     proxy::mask_proxy_for_display,
     report::write_html_report,
     stats::{
@@ -186,13 +186,16 @@ async fn main() -> Result<()> {
     };
     tokio::pin!(sleep_fut);
 
+    let shutdown_sig = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_sig);
+
     let mut fatal_err: Option<anyhow::Error> = None;
 
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
-                info!("received Ctrl+C; stopping streams...");
+            _ = &mut shutdown_sig => {
+                info!("received shutdown signal (SIGINT/SIGTERM); stopping streams...");
                 let _ = shutdown_tx.send(true);
                 break;
             }

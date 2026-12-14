@@ -22,7 +22,7 @@ use speedtrench::{
     okx::{
         OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream,
     },
-    optional_non_empty_path, optional_non_empty_str,
+    optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
     proxy::mask_proxy_for_display,
     report::write_html_report,
     stats::{
@@ -359,6 +359,9 @@ async fn main() -> Result<()> {
         None
     };
 
+    let shutdown_sig = wait_for_shutdown_signal();
+    tokio::pin!(shutdown_sig);
+
     loop {
         let timer_fut = async {
             match phase_deadline {
@@ -369,8 +372,8 @@ async fn main() -> Result<()> {
 
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
-                info!("received Ctrl+C; finalizing report...");
+            _ = &mut shutdown_sig => {
+                info!("received shutdown signal (SIGINT/SIGTERM); finalizing report...");
                 let _ = shutdown_tx.send(true);
                 break;
             }

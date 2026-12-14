@@ -52,26 +52,29 @@ export GEYSER_X_TOKEN_PROVIDER_B="YOUR_PROVIDER_B_TOKEN"
 ./target/release/speedtrench --config geysers.json --duration 60 --html-out logs/report.html
 ```
 
-`geysers.example.json` 示例（同时包含免 Token RPC WS 与需 Token 的 Yellowstone gRPC）：
+`geysers.example.json` 示例（支持 `"enabled": true/false` 开关，省略时默认为 `true`；默认仅启用免 Token 的 `publicnode_ws`，复制即可直接运行）：
 
 ```json
 [
   {
     "name": "publicnode_ws",
     "endpoint": "wss://solana-rpc.publicnode.com",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": true
   },
   {
     "name": "publicnode_grpc",
     "endpoint": "https://solana-yellowstone-grpc.publicnode.com:443",
     "x_token_env": "GEYSER_X_TOKEN_PUBLICNODE_GRPC",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": false
   },
   {
     "name": "provider_b",
     "endpoint": "https://your-geyser-b.example.com:443",
     "x_token_env": "GEYSER_X_TOKEN_PROVIDER_B",
-    "commitment": "processed"
+    "commitment": "processed",
+    "enabled": false
   }
 ]
 ```
@@ -223,38 +226,34 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 
 ## 5. Docker / Docker Compose 快速运行
 
-仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger` 三个二进制）与 `docker-compose.yml`：
+仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger` 三个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
+
+### 三行命令零修改直接运行
 
 ```bash
-# 1. 零前置配置一键运行 60s 实时对比测试（PublicNode RPC WS vs OKX 公开通道）
-#    结束后自动在宿主机 ./logs/ 生成 report.html 与 summary.json
-docker compose up --build
-
-# 2. 挂载自定义多节点 geysers.json，并通过 .env 传入 Token 与可选 HTTP CONNECT 代理
 cp geysers.example.json geysers.json
 cp .env.example .env
-# 在 .env 中设置 GEYSER_CONFIG=/app/geysers.json、GEYSER_X_TOKEN_<NAME> 与可选 SPEEDTRENCH_PROXY=http://host:port
-# 如需在容器内加载 .env 中的自定义 GEYSER_X_TOKEN_<NAME>，取消 docker-compose.yml 中
-# `env_file: [.env]` 与 `./geysers.json:/app/geysers.json:ro` 的注释，再运行：
-docker compose up
-
-# 或直接用命令行临时覆盖参数与代理：
-SPEEDTRENCH_PROXY="http://host.docker.internal:7890" \
-docker compose run --rm \
-  -v "$(pwd)/geysers.json:/app/geysers.json:ro" \
-  speedtrench \
-  --config /app/geysers.json \
-  --okx-mode public \
-  --duration 60 \
-  --grace 8 \
-  --summary-out /app/logs/summary.json \
-  --html-out /app/logs/report.html
-
-# 3. 长期后台运行独立的 pump_geyser_parser 或 okx_ws_logger（位于 tools profile）
-docker compose --profile tools up -d pump_geyser_parser okx_ws_logger
+docker compose up -d
 ```
 
-> 提示：如需以特定宿主机 UID/GID 运行容器，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中设置 `user:`。
+查看实时日志与输出的 JSON 结果：
+
+```bash
+docker compose logs -f speedtrench
+cat ./logs/summary.json
+```
+
+### 启用多个 Geyser 节点与常用 `.env` 参数
+
+1. 编辑 `geysers.json`：将需要测速的节点改为 `"enabled": true`（或新增任意 Yellowstone gRPC `https://...` / Solana RPC WS `wss://...` 节点）。
+2. 编辑 `.env` 配置对应 Token 与测速参数（`env_file: [.env]` 会自动把全部 `GEYSER_X_TOKEN_<NAME>` 注入容器）：
+   - `DURATION=60`：测速时长（秒）；设为 `0` 表示持续运行直到执行 `docker compose stop`（已优雅捕获 `SIGTERM`，停止时自动刷盘输出 `./logs/summary.json`）
+   - `GRACE=8`：结束后的迟到配对宽限期（秒）
+   - `OKX_MODE=public`：`public` | `private` | `both` | `none`
+   - `SPEEDTRENCH_PROXY=http://host.docker.internal:7890`：可选 HTTP CONNECT 代理
+3. 重新运行 `docker compose up -d`（如需后台长期运行独立工具，使用 `docker compose --profile tools up -d pump_geyser_parser okx_ws_logger`）。
+
+> 提示：如需额外生成离线 HTML 报告，仍可手动传入可选参数 `--html-out /app/logs/report.html`（如 `docker compose run --rm speedtrench --duration 60 --summary-out /app/logs/summary.json --html-out /app/logs/report.html`）。如需指定宿主机 UID/GID，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中配置 `user:`。
 
 ---
 
