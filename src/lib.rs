@@ -1,4 +1,5 @@
 pub mod geyser;
+pub mod gmgn;
 pub mod okx;
 pub mod proxy;
 pub mod pump;

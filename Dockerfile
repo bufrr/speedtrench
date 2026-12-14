@@ -20,6 +20,7 @@ RUN mkdir -p src/bin \
     && printf 'fn main() {}\n' > src/bin/speedtrench.rs \
     && printf 'fn main() {}\n' > src/bin/pump_geyser_parser.rs \
     && printf 'fn main() {}\n' > src/bin/okx_ws_logger.rs \
+    && printf 'fn main() {}\n' > src/bin/gmgn_ws_logger.rs \
     && cargo build --release --locked --bins \
     && rm -rf src
 
@@ -30,7 +31,8 @@ RUN touch src/lib.rs src/bin/*.rs \
     && cargo build --release --locked --bins \
     && target/release/speedtrench --help | grep -q -- '--geyser' \
     && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
-    && target/release/okx_ws_logger --help | grep -q -- '--ws-url'
+    && target/release/okx_ws_logger --help | grep -q -- '--ws-url' \
+    && target/release/gmgn_ws_logger --help | grep -q -- '--chain'
 
 # ------------------------------------------------------------------------------
 # Stage 2: Minimal Runtime
@@ -38,7 +40,7 @@ RUN touch src/lib.rs src/bin/*.rs \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -46,6 +48,7 @@ WORKDIR /app
 COPY --from=builder /usr/src/speedtrench/target/release/speedtrench /usr/local/bin/speedtrench
 COPY --from=builder /usr/src/speedtrench/target/release/pump_geyser_parser /usr/local/bin/pump_geyser_parser
 COPY --from=builder /usr/src/speedtrench/target/release/okx_ws_logger /usr/local/bin/okx_ws_logger
+COPY --from=builder /usr/src/speedtrench/target/release/gmgn_ws_logger /usr/local/bin/gmgn_ws_logger
 
 COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json ./
 

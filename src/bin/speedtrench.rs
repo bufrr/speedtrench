@@ -1,7 +1,4 @@
-use std::{
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -18,23 +15,29 @@ use speedtrench::{
         CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, parse_commitment_or_default,
         resolve_geyser_endpoints, run_geyser_stream,
     },
-    non_empty_or,
-    okx::{
-        OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream,
+    gmgn::{
+        GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LAUNCHPAD_PLATFORMS, GMGN_DEFAULT_LIMIT,
+        GMGN_DEFAULT_QUOTE_ADDRESS_TYPES, GmgnApiMode, GmgnConfig, GmgnEvent, GmgnIdentity,
+        GmgnTrenchesQuery, GmgnWsMessage, normalize_default_i64s, normalize_default_strings,
+        run_gmgn_ws_stream,
     },
-    optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
+    non_empty_or,
+    okx::{OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
+    optional_non_empty_path, optional_non_empty_str,
     proxy::mask_proxy_for_display,
     report::write_html_report,
     stats::{
         LatencyTracker, ObservationMeta, SourceTelemetryEvent, format_summary_markdown,
         write_summary_json,
     },
+    wait_for_shutdown_signal,
 };
 
 const OKX_PRIVATE_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe.json");
 const OKX_PUBLIC_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe_public.json");
 const DEFAULT_GEYSER_LOG_PATH: &str = "logs/pump_geyser.jsonl";
 const DEFAULT_OKX_LOG_PATH: &str = "logs/okx_ws.jsonl";
+const DEFAULT_GMGN_LOG_PATH: &str = "logs/gmgn_ws.jsonl";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OkxMode {
@@ -44,10 +47,16 @@ enum OkxMode {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum GmgnMode {
+    None,
+    Trenches,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "speedtrench",
-    about = "Unified single-clock benchmark comparing 1..N Yellowstone Geyser (https://) / Solana RPC WS (wss://) endpoints and OKX WebSocket new-token feeds"
+    about = "Unified single-clock benchmark comparing 1..N Yellowstone Geyser (https://) / Solana RPC WS (wss://) endpoints and OKX/GMGN WebSocket new-token feeds"
 )]
 struct Cli {
     /// Repeatable endpoint spec: `name=https://host:443[|token]` or `name=wss://host[|token]`
@@ -92,6 +101,56 @@ struct Cli {
     /// Override OKX subscribe JSON payload file (valid with --okx-mode public or private)
     #[arg(long)]
     okx_subscribe_file: Option<String>,
+
+    /// GMGN trenches WebSocket feed mode
+    #[arg(long, value_enum, env = "GMGN_MODE", default_value = "none")]
+    gmgn_mode: GmgnMode,
+
+    /// Chain for the GMGN trenches feed (default: sol)
+    #[arg(long, env = "GMGN_CHAIN", default_value = "sol")]
+    gmgn_chain: String,
+
+    /// GMGN launchpad platform filter; repeat or comma-separate
+    #[arg(
+        long = "gmgn-launchpad-platform",
+        value_delimiter = ',',
+        env = "GMGN_LAUNCHPAD_PLATFORMS",
+        default_value = "Pump.fun"
+    )]
+    gmgn_launchpad_platforms: Vec<String>,
+
+    /// GMGN quote_address_type filter values (comma-separated)
+    #[arg(
+        long = "gmgn-quote-address-type",
+        value_delimiter = ',',
+        env = "GMGN_QUOTE_ADDRESS_TYPES",
+        default_value = "4,5,3,1,13,26,0"
+    )]
+    gmgn_quote_address_types: Vec<i64>,
+
+    /// Optional GMGN filter flags (comma-separated)
+    #[arg(long = "gmgn-filter", value_delimiter = ',', env = "GMGN_FILTERS")]
+    gmgn_filters: Vec<String>,
+
+    /// Maximum number of initial snapshot tokens requested for new_creation
+    #[arg(long, env = "GMGN_LIMIT", default_value_t = GMGN_DEFAULT_LIMIT)]
+    gmgn_limit: u32,
+
+    /// GMGN trenches_rank API version: auto tries v2 then v1
+    #[arg(long, value_enum, env = "GMGN_API", default_value = "auto")]
+    gmgn_api: GmgnApiMode,
+
+    /// Complete GMGN WebSocket URL (e.g. copied from browser DevTools)
+    #[arg(long, env = "GMGN_WS_URL")]
+    gmgn_ws_url: Option<String>,
+
+    /// GMGN HTTP origin used for the snapshot/filter lookup
+    #[arg(long, env = "GMGN_HTTP_BASE", default_value = GMGN_DEFAULT_HTTP_BASE)]
+    gmgn_http_base: String,
+
+    /// Path to append GMGN new-token JSONL records
+    #[arg(long, env = "GMGN_LOG_PATH", default_value = DEFAULT_GMGN_LOG_PATH)]
+    gmgn_log_path: String,
 
     /// Optional HTTP CONNECT proxy URL applied to both Geyser/RPC-WS and OKX WebSocket
     #[arg(long, env = "SPEEDTRENCH_PROXY")]
@@ -151,6 +210,20 @@ impl Cli {
         optional_non_empty_path(self.okx_subscribe_file.as_deref())
     }
 
+    fn effective_gmgn_ws_url(&self) -> Option<String> {
+        optional_non_empty_str(self.gmgn_ws_url.as_deref()).map(str::to_owned)
+    }
+
+    fn effective_gmgn_http_base(&self) -> String {
+        non_empty_or(&self.gmgn_http_base, GMGN_DEFAULT_HTTP_BASE)
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
+    fn effective_gmgn_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.gmgn_log_path, DEFAULT_GMGN_LOG_PATH))
+    }
+
     fn effective_geyser_log_path(&self) -> PathBuf {
         PathBuf::from(non_empty_or(&self.geyser_log_path, DEFAULT_GEYSER_LOG_PATH))
     }
@@ -163,6 +236,7 @@ impl Cli {
 enum UnifiedEvent {
     Geyser(ObservedGeyserEvent),
     Okx(OkxWsMessage),
+    Gmgn(GmgnWsMessage),
 }
 
 struct OkxFeedSpec {
@@ -216,15 +290,51 @@ fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
     };
 
     for feed in &feeds {
-        let _: serde_json::Value = serde_json::from_str(&feed.subscribe_json).with_context(|| {
-            format!(
-                "invalid OKX subscription JSON payload for '{}'",
-                feed.source_name
-            )
-        })?;
+        let _: serde_json::Value =
+            serde_json::from_str(&feed.subscribe_json).with_context(|| {
+                format!(
+                    "invalid OKX subscription JSON payload for '{}'",
+                    feed.source_name
+                )
+            })?;
     }
 
     Ok(feeds)
+}
+
+fn build_gmgn_config(cli: &Cli) -> Result<Option<GmgnConfig>> {
+    if cli.gmgn_mode == GmgnMode::None {
+        return Ok(None);
+    }
+    let chain = non_empty_or(&cli.gmgn_chain, "sol").to_owned();
+    let query = GmgnTrenchesQuery {
+        chain: chain.clone(),
+        limit: cli.gmgn_limit,
+        launchpad_platforms: normalize_default_strings(
+            &cli.gmgn_launchpad_platforms,
+            GMGN_DEFAULT_LAUNCHPAD_PLATFORMS,
+        ),
+        quote_address_types: normalize_default_i64s(
+            &cli.gmgn_quote_address_types,
+            GMGN_DEFAULT_QUOTE_ADDRESS_TYPES,
+        ),
+        filters: cli
+            .gmgn_filters
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    };
+    Ok(Some(GmgnConfig {
+        source_name: format!("gmgn:{chain}"),
+        ws_url: cli.effective_gmgn_ws_url(),
+        http_base: cli.effective_gmgn_http_base(),
+        identity: GmgnIdentity::from_env_or_random(),
+        query,
+        api_mode: cli.gmgn_api,
+        proxy_url: cli.effective_proxy(),
+    }))
 }
 
 #[tokio::main]
@@ -244,6 +354,7 @@ async fn main() -> Result<()> {
     let proxy = cli.effective_proxy();
     let geyser_log_path = cli.effective_geyser_log_path();
     let okx_log_path = cli.effective_okx_log_path();
+    let gmgn_log_path = cli.effective_gmgn_log_path();
 
     let endpoints = resolve_geyser_endpoints(
         config_path.as_deref(),
@@ -254,6 +365,7 @@ async fn main() -> Result<()> {
         cli.commitment,
     )?;
     let okx_feeds = build_okx_feeds(&cli)?;
+    let gmgn_config = build_gmgn_config(&cli)?;
 
     let multi_geyser = endpoints.len() >= 2;
     let mut initial_sources: Vec<String> = endpoints
@@ -262,6 +374,9 @@ async fn main() -> Result<()> {
         .collect();
     for feed in &okx_feeds {
         initial_sources.push(feed.source_name.clone());
+    }
+    if let Some(config) = &gmgn_config {
+        initial_sources.push(config.source_name.clone());
     }
 
     let mut geyser_writer = if cli.no_log_files {
@@ -274,6 +389,11 @@ async fn main() -> Result<()> {
     } else {
         Some(JsonlWriter::open_append(&okx_log_path)?)
     };
+    let mut gmgn_writer = if cli.no_log_files || gmgn_config.is_none() {
+        None
+    } else {
+        Some(JsonlWriter::open_append(&gmgn_log_path)?)
+    };
 
     let mut tracker = LatencyTracker::new(initial_sources.clone());
     tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
@@ -282,6 +402,9 @@ async fn main() -> Result<()> {
     }
     for feed in &okx_feeds {
         tracker.set_source_transport(&feed.source_name, "okx-ws");
+    }
+    if let Some(config) = &gmgn_config {
+        tracker.set_source_transport(&config.source_name, "gmgn-ws");
     }
 
     let (unified_tx, mut unified_rx) = mpsc::unbounded_channel::<UnifiedEvent>();
@@ -345,6 +468,25 @@ async fn main() -> Result<()> {
                 rx,
             )
             .await;
+            (name, res)
+        });
+    }
+    if let Some(config) = gmgn_config {
+        let label = config.source_name.clone();
+        let rx = shutdown_rx.clone();
+        let t_tx = Some(telemetry_tx.clone());
+        let (g_tx, mut g_rx) = mpsc::unbounded_channel::<GmgnWsMessage>();
+        let forward_tx = unified_tx.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = g_rx.recv().await {
+                if forward_tx.send(UnifiedEvent::Gmgn(msg)).is_err() {
+                    break;
+                }
+            }
+        });
+        workers.spawn(async move {
+            let name = label.clone();
+            let res = run_gmgn_ws_stream(config, g_tx, t_tx, rx).await;
             (name, res)
         });
     }
@@ -428,6 +570,7 @@ async fn main() -> Result<()> {
                     &mut tracker,
                     geyser_writer.as_mut(),
                     okx_writer.as_mut(),
+                    gmgn_writer.as_mut(),
                 );
             }
         }
@@ -443,6 +586,7 @@ async fn main() -> Result<()> {
             &mut tracker,
             geyser_writer.as_mut(),
             okx_writer.as_mut(),
+            gmgn_writer.as_mut(),
         );
     }
 
@@ -473,6 +617,7 @@ fn process_event(
     tracker: &mut LatencyTracker,
     geyser_writer: Option<&mut JsonlWriter>,
     okx_writer: Option<&mut JsonlWriter>,
+    mut gmgn_writer: Option<&mut JsonlWriter>,
 ) {
     match ev {
         UnifiedEvent::Geyser(obs) => {
@@ -573,6 +718,62 @@ fn process_event(
                         info!(
                             source = %msg.source_name,
                             mint = %hit.mint,
+                            deltas = %deltas.join(", "),
+                            "matched arrival"
+                        );
+                    }
+                }
+            }
+        }
+        UnifiedEvent::Gmgn(msg) => {
+            let is_new_token = msg.event == GmgnEvent::NewToken;
+            let entries = msg.log_entries();
+            for entry in entries {
+                if let Some(writer) = gmgn_writer.as_deref_mut()
+                    && let Ok(line) = serde_json::to_string(&entry)
+                    && let Err(err) = writer.write_line(&line)
+                {
+                    warn!(error = %err, "failed to append GMGN token JSONL log");
+                }
+
+                if !is_new_token {
+                    continue;
+                }
+
+                let meta = ObservationMeta {
+                    slot: None,
+                    signature: None,
+                    instruction: None,
+                    name: entry.token.name.clone(),
+                    symbol: entry.token.symbol.clone(),
+                    okx_create_time_ms: None,
+                };
+                if let Some(outcome) = tracker.record(
+                    &entry.source,
+                    &entry.token.mint,
+                    msg.observed_instant,
+                    msg.wall_utc_ms,
+                    entry.received_at.clone(),
+                    meta,
+                    allow_new_mints,
+                ) {
+                    if outcome.is_first_overall {
+                        info!(
+                            source = %entry.source,
+                            mint = %entry.token.mint,
+                            symbol = ?entry.token.symbol,
+                            "first seen"
+                        );
+                    } else {
+                        let deltas: Vec<String> = outcome
+                            .deltas_vs_existing
+                            .iter()
+                            .map(|d| format!("{:+.1} ms vs {}", d.delta_ms, d.earlier_source))
+                            .collect();
+                        info!(
+                            source = %entry.source,
+                            mint = %entry.token.mint,
+                            symbol = ?entry.token.symbol,
                             deltas = %deltas.join(", "),
                             "matched arrival"
                         );

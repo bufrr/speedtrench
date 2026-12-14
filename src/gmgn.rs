@@ -1,0 +1,1961 @@
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::ValueEnum;
+use futures::{SinkExt, StreamExt};
+use http::HeaderValue;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, watch},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use tracing::{debug, error, info, warn};
+use url::Url;
+
+use crate::{
+    init_crypto_provider, now_utc, proxy::connect_via_http_proxy, stats::SourceTelemetryEvent,
+};
+
+/// Default GMGN trenches ("战壕") WebSocket endpoint.
+pub const GMGN_WS_URL: &str = "wss://ws.gmgn.ai/trs_ws";
+
+/// Default GMGN HTTP origin used to obtain the filter/version snapshot.
+pub const GMGN_DEFAULT_HTTP_BASE: &str = "https://gmgn.ai";
+
+pub const GMGN_TRENCHES_V1_PATH: &str = "/trs/api/v1/trenches_rank";
+pub const GMGN_TRENCHES_V2_PATH: &str = "/trs/api/v2/trenches_rank";
+
+pub const GMGN_TRENCHES_CHANNEL_V1: &str = "trenches_delta";
+pub const GMGN_TRENCHES_CHANNEL_V2: &str = "trs_delta";
+
+pub const GMGN_DEFAULT_APP_VER: &str = "20261214-1896-465c7db7";
+pub const GMGN_DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+pub const GMGN_DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7";
+
+/// Default launchpad platforms used by the Solana Pump.fun trenches stream.
+pub const GMGN_DEFAULT_LAUNCHPAD_PLATFORMS: &[&str] = &["Pump.fun"];
+/// Default `quote_address_type` values used by GMGN's Solana trenches page.
+pub const GMGN_DEFAULT_QUOTE_ADDRESS_TYPES: &[i64] = &[4, 5, 3, 1, 13, 26, 0];
+pub const GMGN_DEFAULT_LIMIT: u32 = 60;
+pub const GMGN_HEARTBEAT_INTERVAL_SECS: u64 = 10;
+
+/// GMGN HTTP endpoint version. The frontend tries v2 first and transparently
+/// falls back to v1 when the chain does not support v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GmgnApiVersion {
+    V1,
+    V2,
+}
+
+impl GmgnApiVersion {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::V1 => GMGN_TRENCHES_V1_PATH,
+            Self::V2 => GMGN_TRENCHES_V2_PATH,
+        }
+    }
+
+    pub fn channel(self) -> &'static str {
+        match self {
+            Self::V1 => GMGN_TRENCHES_CHANNEL_V1,
+            Self::V2 => GMGN_TRENCHES_CHANNEL_V2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum GmgnApiMode {
+    #[default]
+    Auto,
+    V1,
+    V2,
+}
+
+/// Stable per-process identifiers placed in the GMGN WebSocket URL / API query.
+///
+/// The values are not credentials; they mirror the browser worker parameters.
+#[derive(Debug, Clone)]
+pub struct GmgnIdentity {
+    pub device_id: String,
+    pub tab_id: String,
+    pub fp_did: String,
+    pub client_id: String,
+    pub from_app: String,
+    pub app_ver: String,
+    pub tz_name: String,
+    pub tz_offset: i32,
+    pub app_lang: String,
+    pub os: String,
+    pub uuid: String,
+    pub reconnect: String,
+}
+
+impl GmgnIdentity {
+    /// Read optional `GMGN_*` environment overrides and generate a browser-like
+    /// identity for any missing values.
+    pub fn from_env_or_random() -> Self {
+        let app_ver =
+            env_non_empty("GMGN_APP_VER").unwrap_or_else(|| GMGN_DEFAULT_APP_VER.to_owned());
+        let client_id =
+            env_non_empty("GMGN_CLIENT_ID").unwrap_or_else(|| format!("gmgn_web_{app_ver}"));
+        let device_id =
+            env_non_empty("GMGN_DEVICE_ID").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let tab_suffix: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(12)
+            .collect();
+        let tab_id = env_non_empty("GMGN_TAB_ID").unwrap_or_else(|| format!("worker_{tab_suffix}"));
+        let fp_did = env_non_empty("GMGN_FP_DID")
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let uuid_param: String = uuid::Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(16)
+            .collect();
+        let uuid = env_non_empty("GMGN_UUID").unwrap_or(uuid_param);
+        let tz_offset = env_non_empty("GMGN_TZ_OFFSET")
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(28_800);
+
+        Self {
+            device_id,
+            tab_id,
+            fp_did,
+            client_id,
+            from_app: env_non_empty("GMGN_FROM_APP").unwrap_or_else(|| "gmgn".to_owned()),
+            app_ver,
+            tz_name: env_non_empty("GMGN_TZ_NAME").unwrap_or_else(|| "Asia/Shanghai".to_owned()),
+            tz_offset,
+            app_lang: env_non_empty("GMGN_APP_LANG").unwrap_or_else(|| "zh-CN".to_owned()),
+            os: env_non_empty("GMGN_OS").unwrap_or_else(|| "web".to_owned()),
+            uuid,
+            reconnect: env_non_empty("GMGN_RECONNECT").unwrap_or_else(|| "0".to_owned()),
+        }
+    }
+
+    pub fn query_pairs(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("device_id", self.device_id.clone()),
+            ("tab_id", self.tab_id.clone()),
+            ("fp_did", self.fp_did.clone()),
+            ("client_id", self.client_id.clone()),
+            ("from_app", self.from_app.clone()),
+            ("app_ver", self.app_ver.clone()),
+            ("tz_name", self.tz_name.clone()),
+            ("tz_offset", self.tz_offset.to_string()),
+            ("app_lang", self.app_lang.clone()),
+            ("os", self.os.clone()),
+            ("uuid", self.uuid.clone()),
+            ("reconnect", self.reconnect.clone()),
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GmgnTrenchesQuery {
+    pub chain: String,
+    pub limit: u32,
+    pub launchpad_platforms: Vec<String>,
+    pub quote_address_types: Vec<i64>,
+    pub filters: Vec<String>,
+}
+
+impl GmgnTrenchesQuery {
+    pub fn sol_default() -> Self {
+        Self {
+            chain: "sol".to_owned(),
+            limit: GMGN_DEFAULT_LIMIT,
+            launchpad_platforms: GMGN_DEFAULT_LAUNCHPAD_PLATFORMS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            quote_address_types: GMGN_DEFAULT_QUOTE_ADDRESS_TYPES.to_vec(),
+            filters: Vec::new(),
+        }
+    }
+
+    /// The `new_creation` column query posted to `trenches_rank`.
+    ///
+    /// The server derives `filter_id` from this object (ignoring `limit`), so the
+    /// same shape must be used for both HTTP snapshot fetches and any manual
+    /// debugging. The `launchpad_platform` and `quote_address_type` filters are
+    /// required for the Solana new-creation stream to return tokens.
+    pub fn new_creation_value(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("limit".to_owned(), json!(self.limit));
+        if !self.launchpad_platforms.is_empty() {
+            map.insert(
+                "launchpad_platform".to_owned(),
+                json!(self.launchpad_platforms),
+            );
+        }
+        if !self.quote_address_types.is_empty() {
+            map.insert(
+                "quote_address_type".to_owned(),
+                json!(self.quote_address_types),
+            );
+        }
+        if !self.filters.is_empty() {
+            map.insert("filters".to_owned(), json!(self.filters));
+        }
+        Value::Object(map)
+    }
+
+    pub fn request_body(&self, meta: Option<&GmgnConnectionMeta>) -> Value {
+        let mut root = Map::new();
+        if let Some(meta) = meta {
+            root.insert(
+                "meta".to_owned(),
+                json!({
+                    "rg": meta.rg,
+                    "conn_id": meta.conn_id,
+                }),
+            );
+        }
+        root.insert(
+            "params".to_owned(),
+            json!([{
+                "chain": self.chain,
+                "new_creation": self.new_creation_value(),
+            }]),
+        );
+        Value::Object(root)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmgnConnectionMeta {
+    pub conn_id: String,
+    pub rg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GmgnToken {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    pub mint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// GMGN's translated display name (`ts_n` / `trans_name`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trans_name: Option<String>,
+    /// GMGN's translated display symbol (`ts_s` / `trans_symbol`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trans_symbol: Option<String>,
+    /// Chinese translation of the name (`ts_n_cn` / `trans_name_zhcn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trans_name_zhcn: Option<String>,
+    /// Chinese translation of the symbol (`ts_s_cn` / `trans_symbol_zhcn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trans_symbol_zhcn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launchpad_platform: Option<String>,
+    /// Unix timestamp in seconds, when supplied by GMGN.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_timestamp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_cap: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liquidity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GmgnTokenLogEntry {
+    pub received_at: String,
+    pub source: String,
+    pub event: String,
+    pub channel: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_version: Option<String>,
+    #[serde(flatten)]
+    pub token: GmgnToken,
+}
+
+#[derive(Debug, Clone)]
+pub struct GmgnSnapshot {
+    pub chain: String,
+    pub rg: Option<String>,
+    pub filter_id: String,
+    pub version: String,
+    pub api: GmgnApiVersion,
+    pub tokens: Vec<GmgnToken>,
+}
+
+impl GmgnSnapshot {
+    pub fn channel(&self) -> &'static str {
+        self.api.channel()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GmgnEvent {
+    NewToken,
+    TranslationUpdate,
+}
+
+impl GmgnEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NewToken => "new_token",
+            Self::TranslationUpdate => "translation_update",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GmgnWsMessage {
+    pub source_name: String,
+    pub channel: String,
+    pub filter_id: String,
+    pub snapshot_version: String,
+    pub observed_instant: Instant,
+    pub wall_utc_ms: i64,
+    pub received_at: String,
+    pub event: GmgnEvent,
+    pub tokens: Vec<GmgnToken>,
+}
+
+impl GmgnWsMessage {
+    pub fn log_entries(&self) -> Vec<GmgnTokenLogEntry> {
+        self.tokens
+            .iter()
+            .map(|token| GmgnTokenLogEntry {
+                received_at: self.received_at.clone(),
+                source: self.source_name.clone(),
+                event: self.event.as_str().to_owned(),
+                channel: self.channel.clone(),
+                filter_id: Some(self.filter_id.clone()),
+                snapshot_version: Some(self.snapshot_version.clone()),
+                token: token.clone(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KnownToken {
+    token: GmgnToken,
+    announced: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GmgnConfig {
+    pub source_name: String,
+    /// Either a complete WebSocket URL (kept as-is when it already contains a
+    /// query string) or a base URL to which identity parameters are appended.
+    pub ws_url: Option<String>,
+    pub http_base: String,
+    pub identity: GmgnIdentity,
+    pub query: GmgnTrenchesQuery,
+    pub api_mode: GmgnApiMode,
+    pub proxy_url: Option<String>,
+}
+
+impl GmgnConfig {
+    pub fn resolved_ws_url(&self) -> Result<String> {
+        match self.ws_url.as_deref() {
+            Some(url) if url.contains('?') => Ok(url.to_owned()),
+            Some(url) => build_gmgn_ws_url(url, &self.identity),
+            None => build_gmgn_ws_url(GMGN_WS_URL, &self.identity),
+        }
+    }
+}
+
+/// Trim, drop empty values, and fall back to `defaults` when nothing remains.
+pub fn normalize_default_strings(values: &[String], defaults: &[&str]) -> Vec<String> {
+    let normalized: Vec<String> = values
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if normalized.is_empty() {
+        defaults.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        normalized
+    }
+}
+
+/// Use `defaults` when the caller supplied no numeric filter values.
+pub fn normalize_default_i64s(values: &[i64], defaults: &[i64]) -> Vec<i64> {
+    if values.is_empty() {
+        defaults.to_vec()
+    } else {
+        values.to_vec()
+    }
+}
+
+pub fn build_gmgn_ws_url(base: &str, identity: &GmgnIdentity) -> Result<String> {
+    let mut url = Url::parse(base.trim()).context("invalid GMGN WebSocket URL")?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        bail!(
+            "unsupported GMGN WebSocket scheme '{}' (expected ws:// or wss://)",
+            url.scheme()
+        );
+    }
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in identity.query_pairs() {
+            pairs.append_pair(key, &value);
+        }
+    }
+    Ok(url.to_string())
+}
+
+pub fn build_subscribe_value(snapshot: &GmgnSnapshot, chain: &str, rg: Option<&str>) -> Value {
+    let mut msg = Map::new();
+    msg.insert("action".to_owned(), json!("subscribe"));
+    msg.insert("channel".to_owned(), json!(snapshot.channel()));
+    msg.insert("f".to_owned(), json!("w"));
+    msg.insert("id".to_owned(), json!(snapshot.filter_id));
+    if let Some(rg) = rg {
+        msg.insert("rg".to_owned(), json!(rg));
+    }
+    msg.insert(
+        "data".to_owned(),
+        json!([{
+            "chain": chain,
+            "filter_id": snapshot.filter_id,
+            "version": snapshot.version,
+        }]),
+    );
+    Value::Object(msg)
+}
+
+/// Parse a `trenches_rank` HTTP response into the snapshot metadata and initial
+/// `new_creation` token list.
+pub fn parse_trenches_snapshot_response(
+    expected_chain: &str,
+    api: GmgnApiVersion,
+    raw_text: &str,
+    fallback_rg: Option<&str>,
+) -> Result<GmgnSnapshot> {
+    let root: Value = serde_json::from_str(raw_text).context("GMGN returned invalid JSON")?;
+    if let Some(code) = root.get("code").and_then(Value::as_i64)
+        && code != 0
+    {
+        let reason = root.get("reason").and_then(Value::as_str).unwrap_or("");
+        let message = root.get("message").and_then(Value::as_str).unwrap_or("");
+        bail!("GMGN API error code {code}: {message} {reason}");
+    }
+
+    let entries: &[Value] = if let Some(arr) = root.get("data").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = root
+        .get("data")
+        .and_then(|d| d.get("data"))
+        .and_then(Value::as_array)
+    {
+        arr.as_slice()
+    } else if let Some(arr) = root.as_array() {
+        arr.as_slice()
+    } else {
+        bail!("GMGN response is missing a data array");
+    };
+
+    let item = entries
+        .iter()
+        .find(|v| v.get("chain").and_then(Value::as_str) == Some(expected_chain))
+        .or_else(|| entries.first())
+        .context("GMGN response contains no columns")?;
+
+    let column = item
+        .get("new_creation")
+        .or_else(|| item.get("new_creations"))
+        .context("GMGN response is missing new_creation column")?;
+    let filter_id = column
+        .get("filter_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if filter_id.is_empty() {
+        bail!("GMGN response did not include a filter_id for new_creation");
+    }
+    let version = column
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let rg = column
+        .get("rg")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("rg").and_then(Value::as_str))
+        .or_else(|| root.get("rg").and_then(Value::as_str))
+        .or(fallback_rg)
+        .map(str::to_owned);
+
+    let mut tokens = Vec::new();
+    if let Some(arr) = column.get("tokens").and_then(Value::as_array) {
+        for value in arr {
+            if let Some(token) = parse_token_record(value, expected_chain) {
+                tokens.push(token);
+            }
+        }
+    }
+
+    Ok(GmgnSnapshot {
+        chain: expected_chain.to_owned(),
+        rg,
+        filter_id,
+        version,
+        api,
+        tokens,
+    })
+}
+
+/// Extract all token records from a `trenches_delta` / `trs_delta` frame.
+///
+/// Current GMGN frames look like:
+/// `{"channel":"trenches_delta","data":{"fid":"...","v":"...","t":[{"c":"sol","a":"<mint>","f":{...}}]}}`
+/// Older frames may contain `a` (added addresses), `r` (removed addresses) and
+/// `t` (token deltas) arrays. All variants are handled here.
+pub fn extract_ws_token_records(root: &Value, expected_chain: &str) -> Vec<GmgnToken> {
+    let Some(data) = root.get("data") else {
+        return Vec::new();
+    };
+    let mut merged: Vec<GmgnToken> = Vec::new();
+    let mut index = std::collections::HashMap::<String, usize>::new();
+    collect_token_records(data, expected_chain, &mut merged, &mut index);
+    merged
+}
+
+fn collect_token_records(
+    value: &Value,
+    expected_chain: &str,
+    out: &mut Vec<GmgnToken>,
+    index: &mut std::collections::HashMap<String, usize>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_token_records(item, expected_chain, out, index);
+            }
+        }
+        Value::Object(map) => {
+            let has_t_array = map.get("t").is_some_and(Value::is_array);
+            let has_r_array = map.get("r").is_some_and(Value::is_array);
+            let is_message_object =
+                map.contains_key("fid") || map.contains_key("src") || has_t_array || has_r_array;
+
+            if let Some(deltas) = map.get("t").filter(|value| value.is_array()) {
+                collect_token_records(deltas, expected_chain, out, index);
+            }
+
+            // Message-level additions: `data.a = ["mint-1", "mint-2"]`.
+            if is_message_object && let Some(Value::Array(additions)) = map.get("a") {
+                for addition in additions {
+                    if let Some(token) = parse_token_record(addition, expected_chain) {
+                        merge_token(out, index, token);
+                    }
+                }
+            }
+
+            // A token record is an object with an address (and usually `f`).
+            if let Some(token) = parse_token_record(value, expected_chain) {
+                // Do not treat the message object itself as a token if it only
+                // happens to carry a nested `f` field; real token records have
+                // an address and no message-level fid/v/t.
+                if !is_message_object {
+                    merge_token(out, index, token);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn merge_token(out: &mut Vec<GmgnToken>, index: &mut HashMap<String, usize>, token: GmgnToken) {
+    if let Some(&slot) = index.get(&token.mint) {
+        merge_missing_fields(&mut out[slot], &token);
+        merge_translation_fields(&mut out[slot], &token);
+        return;
+    }
+    index.insert(token.mint.clone(), out.len());
+    out.push(token);
+}
+
+fn merge_missing_fields(existing: &mut GmgnToken, update: &GmgnToken) {
+    if existing.chain.is_none() {
+        existing.chain = update.chain.clone();
+    }
+    if existing.name.is_none() {
+        existing.name = update.name.clone();
+    }
+    if existing.symbol.is_none() {
+        existing.symbol = update.symbol.clone();
+    }
+    if existing.launchpad_platform.is_none() {
+        existing.launchpad_platform = update.launchpad_platform.clone();
+    }
+    if existing.created_timestamp.is_none() {
+        existing.created_timestamp = update.created_timestamp;
+    }
+    if existing.creator.is_none() {
+        existing.creator = update.creator.clone();
+    }
+    if existing.progress.is_none() {
+        existing.progress = update.progress;
+    }
+    if existing.market_cap.is_none() {
+        existing.market_cap = update.market_cap;
+    }
+    if existing.liquidity.is_none() {
+        existing.liquidity = update.liquidity;
+    }
+    if existing.holder_count.is_none() {
+        existing.holder_count = update.holder_count;
+    }
+}
+
+/// Merge GMGN's translation fields, returning true when a translation value was
+/// added or changed. Translations can arrive in a frame after the token itself.
+fn merge_translation_fields(existing: &mut GmgnToken, update: &GmgnToken) -> bool {
+    let mut changed = false;
+    if let Some(value) = &update.trans_name
+        && existing.trans_name.as_ref() != Some(value)
+    {
+        existing.trans_name = Some(value.clone());
+        changed = true;
+    }
+    if let Some(value) = &update.trans_symbol
+        && existing.trans_symbol.as_ref() != Some(value)
+    {
+        existing.trans_symbol = Some(value.clone());
+        changed = true;
+    }
+    if let Some(value) = &update.trans_name_zhcn
+        && existing.trans_name_zhcn.as_ref() != Some(value)
+    {
+        existing.trans_name_zhcn = Some(value.clone());
+        changed = true;
+    }
+    if let Some(value) = &update.trans_symbol_zhcn
+        && existing.trans_symbol_zhcn.as_ref() != Some(value)
+    {
+        existing.trans_symbol_zhcn = Some(value.clone());
+        changed = true;
+    }
+    changed
+}
+
+fn parse_token_record(value: &Value, expected_chain: &str) -> Option<GmgnToken> {
+    let chain =
+        token_string(value, &["n", "c", "chain"]).unwrap_or_else(|| expected_chain.to_owned());
+    if chain != expected_chain {
+        return None;
+    }
+    let mint = token_string(
+        value,
+        &[
+            "a",
+            "address",
+            "mint",
+            "token_address",
+            "tokenAddress",
+            "base_address",
+        ],
+    )?;
+    if !is_valid_address(&chain, &mint) {
+        return None;
+    }
+    let created_timestamp = token_i64(value, &["ct", "created_timestamp", "createdTimestamp"])
+        .map(normalize_seconds_timestamp);
+
+    Some(GmgnToken {
+        chain: Some(chain),
+        mint,
+        name: token_string(value, &["nm", "name", "tokenName", "token_name"]),
+        symbol: token_string(value, &["s", "symbol", "tokenSymbol", "token_symbol"]),
+        trans_name: token_string(value, &["ts_n", "trans_name"]),
+        trans_symbol: token_string(value, &["ts_s", "trans_symbol"]),
+        trans_name_zhcn: token_string(value, &["ts_n_cn", "trans_name_zhcn"]),
+        trans_symbol_zhcn: token_string(value, &["ts_s_cn", "trans_symbol_zhcn"]),
+        launchpad_platform: token_string(
+            value,
+            &[
+                "lpp",
+                "launchpad_platform",
+                "launchpadPlatform",
+                "launchpad",
+            ],
+        ),
+        created_timestamp,
+        creator: token_string(
+            value,
+            &["d_ct", "creator", "creator_address", "creatorAddress"],
+        ),
+        progress: token_f64(value, &["pg", "progress"]),
+        market_cap: token_f64(
+            value,
+            &[
+                "mc",
+                "usd_market_cap",
+                "market_cap",
+                "marketcap",
+                "marketCap",
+            ],
+        ),
+        liquidity: token_f64(value, &["lq", "liquidity"]),
+        holder_count: token_i64(value, &["hd", "holder_count", "holderCount"]),
+    })
+}
+
+fn normalize_seconds_timestamp(value: i64) -> i64 {
+    if value >= 1_000_000_000_000 {
+        value / 1_000
+    } else {
+        value
+    }
+}
+
+fn token_field<'a>(token: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let obj = token.as_object()?;
+    let nested = obj.get("f").and_then(Value::as_object);
+    for key in keys {
+        if let Some(value) = obj.get(*key)
+            && usable_value(value)
+        {
+            return Some(value);
+        }
+        if let Some(fields) = nested
+            && let Some(value) = fields.get(*key)
+            && usable_value(value)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn usable_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn token_string(token: &Value, keys: &[&str]) -> Option<String> {
+    token_field(token, keys).and_then(value_to_string)
+}
+
+fn token_i64(token: &Value, keys: &[&str]) -> Option<i64> {
+    token_field(token, keys).and_then(value_to_i64)
+}
+
+fn token_f64(token: &Value, keys: &[&str]) -> Option<f64> {
+    token_field(token, keys).and_then(value_to_f64)
+}
+
+fn value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn value_to_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|v| v.round() as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok().or_else(|| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|v| v.round() as i64)
+        }),
+        _ => None,
+    }
+}
+
+fn value_to_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+fn is_valid_solana_pubkey(candidate: &str) -> bool {
+    if !(32..=44).contains(&candidate.len()) {
+        return false;
+    }
+    bs58::decode(candidate)
+        .into_vec()
+        .map(|bytes| bytes.len() == 32)
+        .unwrap_or(false)
+}
+
+fn looks_like_evm_address(candidate: &str) -> bool {
+    candidate.len() == 42
+        && candidate.starts_with("0x")
+        && candidate[2..].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_valid_address(chain: &str, candidate: &str) -> bool {
+    if chain == "sol" {
+        is_valid_solana_pubkey(candidate)
+    } else if chain.is_empty() {
+        is_valid_solana_pubkey(candidate) || looks_like_evm_address(candidate)
+    } else {
+        !candidate.is_empty() && candidate.len() <= 128
+    }
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_ws_connected(value: &Value) -> Option<GmgnConnectionMeta> {
+    if value.get("type").and_then(Value::as_str) != Some("connected") {
+        return None;
+    }
+    let conn_id = value.get("conn_id").and_then(Value::as_str)?.to_owned();
+    let rg = value.get("rg").and_then(Value::as_str)?.to_owned();
+    Some(GmgnConnectionMeta { conn_id, rg })
+}
+
+fn parse_ws_error(value: &Value) -> Option<(Option<String>, Option<String>)> {
+    if value.get("type").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    let code = value.get("code").and_then(value_to_string);
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((code, message))
+}
+
+fn parse_heartbeat_client_ts(value: &Value) -> Option<i64> {
+    if value.get("channel").and_then(Value::as_str) != Some("heartbeat") {
+        return None;
+    }
+    let data = value.get("data")?;
+    let item = data.as_array().and_then(|arr| arr.first()).unwrap_or(data);
+    item.get("client_ts").and_then(value_to_i64)
+}
+
+/// Build a GMGN HTTP snapshot client. `curl` is used automatically when the
+/// reqwest request is rejected by Cloudflare (HTTP 401/403 or a challenge page),
+/// because GMGN's edge sometimes rejects non-curl TLS/HTTP fingerprints.
+struct GmgnHttpClient {
+    client: reqwest::Client,
+    http_base: String,
+    proxy_url: Option<String>,
+    curl_forced: AtomicBool,
+}
+
+impl GmgnHttpClient {
+    fn new(http_base: &str, proxy_url: Option<&str>) -> Result<Self> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("accept", HeaderValue::from_static("*/*"));
+        headers.insert("origin", HeaderValue::from_static("https://gmgn.ai"));
+        headers.insert("referer", HeaderValue::from_static("https://gmgn.ai/"));
+        headers.insert("cache-control", HeaderValue::from_static("no-cache"));
+        headers.insert("pragma", HeaderValue::from_static("no-cache"));
+        headers.insert(
+            "accept-language",
+            HeaderValue::from_static(GMGN_DEFAULT_ACCEPT_LANGUAGE),
+        );
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static(GMGN_DEFAULT_USER_AGENT),
+        );
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+
+        let mut builder = reqwest::Client::builder()
+            .http1_only()
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            builder =
+                builder.proxy(reqwest::Proxy::all(proxy).context("invalid GMGN HTTP proxy URL")?);
+        }
+        let client = builder
+            .build()
+            .context("failed to build GMGN HTTP client")?;
+
+        Ok(Self {
+            client,
+            http_base: http_base.trim_end_matches('/').to_owned(),
+            proxy_url: proxy_url.map(str::to_owned),
+            curl_forced: AtomicBool::new(false),
+        })
+    }
+
+    fn api_url(&self, api: GmgnApiVersion) -> String {
+        format!("{}{}", self.http_base, api.path())
+    }
+
+    async fn fetch_snapshot(
+        &self,
+        query: &GmgnTrenchesQuery,
+        api_mode: GmgnApiMode,
+        meta: Option<&GmgnConnectionMeta>,
+    ) -> Result<GmgnSnapshot> {
+        let body = query.request_body(meta).to_string();
+        match api_mode {
+            GmgnApiMode::Auto => {
+                let v2_result = self
+                    .try_api(GmgnApiVersion::V2, &body, &query.chain, meta)
+                    .await;
+                match v2_result {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(v2_err) => {
+                        debug!(
+                            error = %format!("{v2_err:#}"),
+                            "GMGN v2 trenches snapshot unavailable; falling back to v1"
+                        );
+                        self.try_api(GmgnApiVersion::V1, &body, &query.chain, meta)
+                            .await
+                            .map_err(|v1_err| {
+                                anyhow!("GMGN v2 failed: {v2_err:#}; GMGN v1 failed: {v1_err:#}")
+                            })
+                    }
+                }
+            }
+            GmgnApiMode::V1 => {
+                self.try_api(GmgnApiVersion::V1, &body, &query.chain, meta)
+                    .await
+            }
+            GmgnApiMode::V2 => {
+                self.try_api(GmgnApiVersion::V2, &body, &query.chain, meta)
+                    .await
+            }
+        }
+    }
+
+    async fn try_api(
+        &self,
+        api: GmgnApiVersion,
+        body: &str,
+        chain: &str,
+        meta: Option<&GmgnConnectionMeta>,
+    ) -> Result<GmgnSnapshot> {
+        let (status, text) = self.post(api, body).await?;
+        if status != 200 {
+            bail!(
+                "GMGN {} API returned HTTP {}: {}",
+                api.path(),
+                status,
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        parse_trenches_snapshot_response(chain, api, &text, meta.map(|m| m.rg.as_str()))
+    }
+
+    async fn post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
+        if self.curl_forced.load(Ordering::Relaxed) {
+            return self.curl_post(api, body).await;
+        }
+
+        match self.reqwest_post(api, body).await {
+            Ok((status, text)) => {
+                if matches!(status, 401 | 403) || is_cloudflare_challenge(&text) {
+                    warn!(
+                        status,
+                        "GMGN HTTP API rejected the reqwest request with a Cloudflare challenge; retrying via curl"
+                    );
+                    self.curl_forced.store(true, Ordering::Relaxed);
+                    self.curl_post(api, body).await
+                } else {
+                    Ok((status, text))
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    "GMGN HTTP API request failed via reqwest; retrying via curl"
+                );
+                match self.curl_post(api, body).await {
+                    Ok(result) => {
+                        self.curl_forced.store(true, Ordering::Relaxed);
+                        Ok(result)
+                    }
+                    Err(curl_err) => Err(anyhow!(
+                        "GMGN HTTP request failed via reqwest ({err:#}) and curl fallback ({curl_err:#})"
+                    )),
+                }
+            }
+        }
+    }
+
+    async fn reqwest_post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
+        let resp = self
+            .client
+            .post(self.api_url(api))
+            .body(body.to_owned())
+            .send()
+            .await
+            .with_context(|| format!("GMGN {} HTTP request failed", api.path()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.context("failed to read GMGN HTTP body")?;
+        Ok((status, text))
+    }
+
+    async fn curl_post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
+        let url = self.api_url(api);
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.arg("--http1.1")
+            .arg("-sS")
+            .arg("--max-time")
+            .arg("20")
+            .arg("-X")
+            .arg("POST");
+        if let Some(proxy) = self.proxy_url.as_deref()
+            && !proxy.trim().is_empty()
+        {
+            // Pass the proxy through the environment rather than the command
+            // line so credentials never appear in the local process list.
+            let proxy = proxy.trim();
+            cmd.env("https_proxy", proxy)
+                .env("http_proxy", proxy)
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY");
+        }
+        cmd.arg(&url)
+            .arg("-H")
+            .arg("Origin: https://gmgn.ai")
+            .arg("-H")
+            .arg("Referer: https://gmgn.ai/")
+            .arg("-H")
+            .arg("Cache-Control: no-cache")
+            .arg("-H")
+            .arg("Pragma: no-cache")
+            .arg("-H")
+            .arg(format!("Accept-Language: {}", GMGN_DEFAULT_ACCEPT_LANGUAGE))
+            .arg("-H")
+            .arg(format!("User-Agent: {}", GMGN_DEFAULT_USER_AGENT))
+            .arg("-H")
+            .arg("Content-Type: application/json")
+            .arg("--data-binary")
+            .arg(body)
+            .arg("-w")
+            .arg("\n%{http_code}");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let output = cmd
+            .output()
+            .await
+            .context("failed to spawn curl for GMGN HTTP API; install curl or use a network where reqwest is accepted")?;
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if !output.status.success() && stdout.trim().is_empty() {
+            bail!("curl failed for GMGN HTTP API: {stderr}");
+        }
+        let (text, status) = match stdout.rfind('\n') {
+            Some(idx) => {
+                let (body, code) = stdout.split_at(idx);
+                let code = code.trim().parse::<u16>().unwrap_or(0);
+                (body.to_owned(), code)
+            }
+            None => (stdout, 0),
+        };
+        if status == 0 {
+            bail!(
+                "curl did not return a GMGN HTTP status{}",
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            );
+        }
+        Ok((status, text))
+    }
+}
+
+fn is_cloudflare_challenge(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("<title>just a moment") || lower.contains("attention required! | cloudflare")
+}
+
+/// Connect to GMGN's WS endpoint either directly or through an HTTP CONNECT proxy.
+async fn connect_gmgn_ws(
+    ws_url: &str,
+    proxy_url: Option<&str>,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    init_crypto_provider();
+
+    let parsed = Url::parse(ws_url.trim()).context("invalid GMGN WebSocket URL")?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        bail!(
+            "unsupported GMGN WebSocket scheme '{}' (expected ws:// or wss://)",
+            parsed.scheme()
+        );
+    }
+    let host = parsed
+        .host_str()
+        .context("GMGN WebSocket URL is missing host")?;
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "wss" { 443 } else { 80 });
+
+    let tcp = if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        connect_via_http_proxy(proxy, host, port)
+            .await
+            .context("failed to open HTTP CONNECT tunnel for GMGN WebSocket")?
+    } else {
+        let stream =
+            tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host, port)))
+                .await
+                .context("GMGN WebSocket TCP connect timed out")?
+                .context("failed to establish TCP connection to GMGN WebSocket")?;
+        let _ = stream.set_nodelay(true);
+        stream
+    };
+
+    let mut request = ws_url
+        .trim()
+        .into_client_request()
+        .context("failed to build GMGN WebSocket upgrade request")?;
+    {
+        let headers = request.headers_mut();
+        headers.insert("Origin", HeaderValue::from_static("https://gmgn.ai"));
+        headers.insert(
+            "User-Agent",
+            HeaderValue::from_static(GMGN_DEFAULT_USER_AGENT),
+        );
+        headers.insert(
+            "Accept-Language",
+            HeaderValue::from_static(GMGN_DEFAULT_ACCEPT_LANGUAGE),
+        );
+        headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
+        headers.insert("Pragma", HeaderValue::from_static("no-cache"));
+    }
+
+    let (ws_stream, _response) = tokio::time::timeout(
+        Duration::from_secs(15),
+        client_async_tls_with_config(request, tcp, None, None),
+    )
+    .await
+    .context("GMGN WebSocket TLS/upgrade handshake timed out")?
+    .context("GMGN WebSocket TLS/upgrade handshake failed")?;
+
+    Ok(ws_stream)
+}
+
+async fn wait_for_connected(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    timeout: Duration,
+) -> Result<GmgnConnectionMeta> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out waiting for GMGN connected frame");
+        }
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) => bail!("timed out waiting for GMGN connected frame"),
+            Ok(Some(Ok(Message::Text(text)))) => {
+                let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                    continue;
+                };
+                if let Some(meta) = parse_ws_connected(&value) {
+                    return Ok(meta);
+                }
+                if let Some((code, message)) = parse_ws_error(&value) {
+                    bail!(
+                        "GMGN WebSocket error before subscribe: {} {}",
+                        code.unwrap_or_default(),
+                        message.unwrap_or_default()
+                    );
+                }
+            }
+            Ok(Some(Ok(Message::Ping(payload)))) => {
+                ws.send(Message::Pong(payload))
+                    .await
+                    .context("failed to reply to GMGN WebSocket ping")?;
+            }
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                bail!("GMGN WebSocket closed before connected frame: {frame:?}");
+            }
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(err))) => {
+                bail!("GMGN WebSocket error before connected frame: {err}");
+            }
+            Ok(None) => bail!("GMGN WebSocket stream ended before connected frame"),
+        }
+    }
+}
+
+/// Run a GMGN trenches WebSocket stream until shutdown.
+///
+/// The flow mirrors GMGN's web worker:
+/// 1. connect with browser-like query parameters,
+/// 2. wait for the `connected` frame (`rg` + `conn_id`),
+/// 3. fetch the `trenches_rank` snapshot (filter_id + version + initial tokens),
+/// 4. subscribe to `trenches_delta` (v1) or `trs_delta` (v2),
+/// 5. emit only tokens that were not present in the initial snapshot.
+pub async fn run_gmgn_ws_stream(
+    config: GmgnConfig,
+    tx: mpsc::UnboundedSender<GmgnWsMessage>,
+    telemetry_tx: Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let source_name = config.source_name.clone();
+    let transport = "gmgn-ws";
+    let ws_url = config.resolved_ws_url()?;
+    let http = GmgnHttpClient::new(&config.http_base, config.proxy_url.as_deref())?;
+    let mut known_tokens: HashMap<String, KnownToken> = HashMap::new();
+    let mut backoff = Duration::from_millis(500);
+    let max_backoff = Duration::from_secs(15);
+
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
+        emit_status(&telemetry_tx, &source_name, transport, "connecting");
+        info!(
+            source = %source_name,
+            ws_url = %ws_url,
+            chain = %config.query.chain,
+            api_mode = ?config.api_mode,
+            via_proxy = config.proxy_url.is_some(),
+            "connecting to GMGN trenches WebSocket..."
+        );
+
+        let mut ws = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            res = connect_gmgn_ws(&ws_url, config.proxy_url.as_deref()) => {
+                match res {
+                    Ok(ws) => ws,
+                    Err(err) => {
+                        emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+                        error!(
+                            source = %source_name,
+                            error = %format!("{err:#}"),
+                            retry_in = ?backoff,
+                            "GMGN WebSocket connection failed; retrying"
+                        );
+                        if sleep_or_shutdown(backoff, &mut shutdown).await {
+                            return Ok(());
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let connection = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            res = wait_for_connected(&mut ws, Duration::from_secs(15)) => res,
+        };
+        let connection = match connection {
+            Ok(meta) => meta,
+            Err(err) => {
+                emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+                error!(
+                    source = %source_name,
+                    error = %format!("{err:#}"),
+                    retry_in = ?backoff,
+                    "GMGN WebSocket did not become ready; retrying"
+                );
+                let _ = ws.close(None).await;
+                if sleep_or_shutdown(backoff, &mut shutdown).await {
+                    return Ok(());
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        let snapshot = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+            res = http.fetch_snapshot(&config.query, config.api_mode, Some(&connection)) => res,
+        };
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+                error!(
+                    source = %source_name,
+                    error = %format!("{err:#}"),
+                    retry_in = ?backoff,
+                    "GMGN snapshot fetch failed; retrying"
+                );
+                let _ = ws.close(None).await;
+                if sleep_or_shutdown(backoff, &mut shutdown).await {
+                    return Ok(());
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        if snapshot.version.trim().is_empty() {
+            emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+            error!(
+                source = %source_name,
+                filter_id = %snapshot.filter_id,
+                chain = %config.query.chain,
+                "GMGN returned an empty snapshot version; check launchpad-platform/quote-address-type filters"
+            );
+            let _ = ws.close(None).await;
+            if sleep_or_shutdown(backoff, &mut shutdown).await {
+                return Ok(());
+            }
+            backoff = (backoff * 2).min(max_backoff);
+            continue;
+        }
+
+        let rg = snapshot.rg.clone().unwrap_or_else(|| connection.rg.clone());
+        let subscribe = build_subscribe_value(&snapshot, &config.query.chain, Some(&rg));
+        let (mut write, mut read) = ws.split();
+        if let Err(err) = write
+            .send(Message::Text(subscribe.to_string().into()))
+            .await
+        {
+            emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+            error!(
+                source = %source_name,
+                error = %err,
+                retry_in = ?backoff,
+                "failed to send GMGN subscribe payload; retrying"
+            );
+            if sleep_or_shutdown(backoff, &mut shutdown).await {
+                return Ok(());
+            }
+            backoff = (backoff * 2).min(max_backoff);
+            continue;
+        }
+
+        // Snapshot tokens are the baseline. Tokens that arrive later via the
+        // delta stream and were not in any previous snapshot are reported once.
+        // If a previously announced token gained a translation while we were
+        // disconnected, the refreshed snapshot is used to emit that translation.
+        let snapshot_observed_instant = Instant::now();
+        let (snapshot_wall_utc_ms, snapshot_received_at) = now_utc();
+        let mut snapshot_translation_updates = Vec::new();
+        for token in &snapshot.tokens {
+            if let Some(known) = known_tokens.get_mut(&token.mint) {
+                merge_missing_fields(&mut known.token, token);
+                if merge_translation_fields(&mut known.token, token) && known.announced {
+                    snapshot_translation_updates.push(known.token.clone());
+                }
+            } else {
+                known_tokens.insert(
+                    token.mint.clone(),
+                    KnownToken {
+                        token: token.clone(),
+                        announced: false,
+                    },
+                );
+            }
+        }
+        if !snapshot_translation_updates.is_empty()
+            && tx
+                .send(GmgnWsMessage {
+                    source_name: source_name.clone(),
+                    channel: snapshot.channel().to_owned(),
+                    filter_id: snapshot.filter_id.clone(),
+                    snapshot_version: snapshot.version.clone(),
+                    observed_instant: snapshot_observed_instant,
+                    wall_utc_ms: snapshot_wall_utc_ms,
+                    received_at: snapshot_received_at,
+                    event: GmgnEvent::TranslationUpdate,
+                    tokens: snapshot_translation_updates,
+                })
+                .is_err()
+        {
+            return Ok(());
+        }
+
+        backoff = Duration::from_millis(500);
+        emit_status(&telemetry_tx, &source_name, transport, "connected");
+        info!(
+            source = %source_name,
+            channel = %snapshot.channel(),
+            filter_id = %snapshot.filter_id,
+            version = %snapshot.version,
+            initial_tokens = snapshot.tokens.len(),
+            "GMGN trenches WebSocket subscribed"
+        );
+
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(GMGN_HEARTBEAT_INTERVAL_SECS),
+        );
+        let mut pending_heartbeat: Option<(i64, Instant)> = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => {
+                    let _ = write.close().await;
+                    return Ok(());
+                }
+                _ = heartbeat.tick() => {
+                    let now_ms = now_utc().0;
+                    let payload = json!({
+                        "action": "heartbeat",
+                        "client_ts": now_ms,
+                        "srv_ts": now_ms,
+                    });
+                    if let Err(err) = write.send(Message::Text(payload.to_string().into())).await {
+                        warn!(source = %source_name, error = %err, "failed to send GMGN heartbeat; reconnecting");
+                        break;
+                    }
+                    pending_heartbeat = Some((now_ms, Instant::now()));
+                    debug!(source = %source_name, "sent GMGN heartbeat");
+                }
+                frame = read.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(text))) => {
+                            let observed_instant = Instant::now();
+                            let (wall_utc_ms, received_at) = now_utc();
+                            let raw = text.as_str();
+                            let Ok(value) = serde_json::from_str::<Value>(raw) else {
+                                debug!(source = %source_name, "ignored non-JSON GMGN frame");
+                                continue;
+                            };
+
+                            if let Some(meta) = parse_ws_connected(&value) {
+                                debug!(source = %source_name, conn_id = %meta.conn_id, rg = %meta.rg, "GMGN connection metadata refreshed");
+                                continue;
+                            }
+
+                            if let Some((code, message)) = parse_ws_error(&value) {
+                                let fatal = matches!(
+                                    code.as_deref(),
+                                    Some("version_too_old" | "invalid_filter_id" | "unknown_channel")
+                                );
+                                if fatal {
+                                    emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+                                }
+                                error!(
+                                    source = %source_name,
+                                    code = %code.clone().unwrap_or_default(),
+                                    message = %message.clone().unwrap_or_default(),
+                                    fatal,
+                                    "GMGN WebSocket error"
+                                );
+                                if fatal {
+                                    break;
+                                }
+                                continue;
+                            }
+
+                            if let Some(client_ts) = parse_heartbeat_client_ts(&value) {
+                                if let Some((sent_ts, sent_at)) = pending_heartbeat
+                                    && sent_ts == client_ts
+                                {
+                                    pending_heartbeat = None;
+                                    let rtt_ms = sent_at.elapsed().as_secs_f64() * 1000.0;
+                                    emit_rtt(&telemetry_tx, &source_name, rtt_ms);
+                                    debug!(source = %source_name, rtt_ms = format!("{rtt_ms:.1}"), "GMGN heartbeat RTT");
+                                }
+                                continue;
+                            }
+
+                            if value.get("channel").and_then(Value::as_str) == Some("ack") {
+                                debug!(source = %source_name, "GMGN subscription acknowledged");
+                                continue;
+                            }
+
+                            if value.get("channel").and_then(Value::as_str)
+                                != Some(snapshot.channel())
+                            {
+                                continue;
+                            }
+
+                            emit_raw_event(&telemetry_tx, &source_name);
+                            let records = extract_ws_token_records(&value, &config.query.chain);
+                            if records.is_empty() {
+                                continue;
+                            }
+                            let mut new_tokens = Vec::new();
+                            let mut translation_updates = Vec::new();
+                            for record in records {
+                                if let Some(known) = known_tokens.get_mut(&record.mint) {
+                                    merge_missing_fields(&mut known.token, &record);
+                                    let translation_changed =
+                                        merge_translation_fields(&mut known.token, &record);
+                                    if known.announced && translation_changed {
+                                        translation_updates.push(known.token.clone());
+                                    }
+                                } else {
+                                    known_tokens.insert(
+                                        record.mint.clone(),
+                                        KnownToken {
+                                            token: record.clone(),
+                                            announced: true,
+                                        },
+                                    );
+                                    new_tokens.push(record);
+                                }
+                            }
+                            for (event, tokens) in [
+                                (GmgnEvent::NewToken, new_tokens),
+                                (GmgnEvent::TranslationUpdate, translation_updates),
+                            ] {
+                                if tokens.is_empty() {
+                                    continue;
+                                }
+                                if tx
+                                    .send(GmgnWsMessage {
+                                        source_name: source_name.clone(),
+                                        channel: snapshot.channel().to_owned(),
+                                        filter_id: snapshot.filter_id.clone(),
+                                        snapshot_version: snapshot.version.clone(),
+                                        observed_instant,
+                                        wall_utc_ms,
+                                        received_at: received_at.clone(),
+                                        event,
+                                        tokens,
+                                    })
+                                    .is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            if let Err(err) = write.send(Message::Pong(payload)).await {
+                                warn!(source = %source_name, error = %err, "failed to reply to GMGN WebSocket ping; reconnecting");
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        Some(Ok(Message::Close(frame))) => {
+                            warn!(source = %source_name, frame = ?frame, "GMGN WebSocket closed by server; reconnecting");
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => {
+                            warn!(source = %source_name, error = %err, "GMGN WebSocket read error; reconnecting");
+                            break;
+                        }
+                        None => {
+                            warn!(source = %source_name, "GMGN WebSocket stream ended; reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        emit_status(&telemetry_tx, &source_name, transport, "reconnecting");
+        if sleep_or_shutdown(backoff, &mut shutdown).await {
+            return Ok(());
+        }
+        backoff = (backoff * 2).min(max_backoff);
+    }
+}
+
+fn emit_status(
+    tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
+    source: &str,
+    transport: &str,
+    status: &str,
+) {
+    if let Some(tx) = tx {
+        let _ = tx.send(SourceTelemetryEvent::Status {
+            source: source.to_owned(),
+            transport: transport.to_owned(),
+            status: status.to_owned(),
+        });
+    }
+}
+
+fn emit_raw_event(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str) {
+    if let Some(tx) = tx {
+        let _ = tx.send(SourceTelemetryEvent::RawEvent {
+            source: source.to_owned(),
+        });
+    }
+}
+
+fn emit_rtt(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str, rtt_ms: f64) {
+    if let Some(tx) = tx {
+        let _ = tx.send(SourceTelemetryEvent::RttMs {
+            source: source.to_owned(),
+            rtt_ms,
+        });
+    }
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => true,
+        _ = tokio::time::sleep(duration) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_mint(byte: u8) -> String {
+        bs58::encode([byte; 32]).into_string()
+    }
+
+    fn sample_identity() -> GmgnIdentity {
+        GmgnIdentity {
+            device_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+            tab_id: "worker_0123456789ab".to_owned(),
+            fp_did: "0123456789abcdef0123456789abcdef".to_owned(),
+            client_id: "gmgn_web_test".to_owned(),
+            from_app: "gmgn".to_owned(),
+            app_ver: "test".to_owned(),
+            tz_name: "Asia/Shanghai".to_owned(),
+            tz_offset: 28_800,
+            app_lang: "zh-CN".to_owned(),
+            os: "web".to_owned(),
+            uuid: "0123456789abcdef".to_owned(),
+            reconnect: "0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn builds_ws_url_with_browser_identity_params() {
+        let url = build_gmgn_ws_url(GMGN_WS_URL, &sample_identity()).unwrap();
+        assert!(url.starts_with("wss://ws.gmgn.ai/trs_ws?"));
+        assert!(url.contains("device_id=00000000-0000-4000-8000-000000000001"));
+        assert!(url.contains("tab_id=worker_0123456789ab"));
+        assert!(url.contains("client_id=gmgn_web_test"));
+        assert!(url.contains("tz_offset=28800"));
+        assert!(url.contains("reconnect=0"));
+    }
+
+    #[test]
+    fn query_body_contains_required_solana_filters() {
+        let query = GmgnTrenchesQuery::sol_default();
+        let body = query.request_body(None);
+        assert_eq!(body["params"][0]["chain"], "sol");
+        assert_eq!(body["params"][0]["new_creation"]["limit"], 60);
+        assert_eq!(
+            body["params"][0]["new_creation"]["launchpad_platform"][0],
+            "Pump.fun"
+        );
+        assert_eq!(
+            body["params"][0]["new_creation"]["quote_address_type"][0],
+            4
+        );
+        assert!(body["meta"].is_null());
+    }
+
+    #[test]
+    fn parses_snapshot_metadata_and_tokens() {
+        let mint_a = sample_mint(7);
+        let mint_b = sample_mint(8);
+        let body = format!(
+            r#"{{
+                "code": 0,
+                "data": [{{
+                    "chain": "sol",
+                    "rg": "hk",
+                    "new_creation": {{
+                        "filter_id": "sol_nc_0123456789abcdef",
+                        "version": "C788E2411CBAA850",
+                        "tokens": [
+                            {{"n":"sol","a":"{mint_a}","nm":"Alpha","s":"ALPHA","ts_n":"Alpha","ts_s":"ALPHA","ts_n_cn":"阿尔法","ts_s_cn":"阿尔法","ct":1797248822,"lpp":"Pump.fun","pg":0.12,"mc":1234.5,"lq":99.0,"hd":3}},
+                            {{"n":"sol","a":"not-a-mint","nm":"Bad","s":"BAD"}},
+                            {{"n":"sol","a":"{mint_b}","name":"Beta","symbol":"BETA","trans_name":"Beta","trans_symbol":"BETA","created_timestamp":1797248823000}}
+                        ]
+                    }}
+                }}]
+            }}"#
+        );
+        let snapshot =
+            parse_trenches_snapshot_response("sol", GmgnApiVersion::V1, &body, None).unwrap();
+        assert_eq!(snapshot.filter_id, "sol_nc_0123456789abcdef");
+        assert_eq!(snapshot.version, "C788E2411CBAA850");
+        assert_eq!(snapshot.rg.as_deref(), Some("hk"));
+        assert_eq!(snapshot.tokens.len(), 2);
+        assert_eq!(snapshot.tokens[0].mint, mint_a);
+        assert_eq!(snapshot.tokens[0].name.as_deref(), Some("Alpha"));
+        assert_eq!(snapshot.tokens[0].symbol.as_deref(), Some("ALPHA"));
+        assert_eq!(snapshot.tokens[0].trans_name.as_deref(), Some("Alpha"));
+        assert_eq!(snapshot.tokens[0].trans_symbol.as_deref(), Some("ALPHA"));
+        assert_eq!(
+            snapshot.tokens[0].trans_name_zhcn.as_deref(),
+            Some("阿尔法")
+        );
+        assert_eq!(
+            snapshot.tokens[0].trans_symbol_zhcn.as_deref(),
+            Some("阿尔法")
+        );
+        assert_eq!(snapshot.tokens[0].created_timestamp, Some(1_797_248_822));
+        assert_eq!(snapshot.tokens[0].holder_count, Some(3));
+        assert_eq!(snapshot.tokens[1].mint, mint_b);
+        assert_eq!(snapshot.tokens[1].trans_name.as_deref(), Some("Beta"));
+        assert_eq!(snapshot.tokens[1].trans_symbol.as_deref(), Some("BETA"));
+        assert_eq!(snapshot.tokens[1].created_timestamp, Some(1_797_248_823));
+    }
+
+    #[test]
+    fn parses_emoji_translation_without_chinese_translation() {
+        let mint = sample_mint(41);
+        let body = format!(
+            r#"{{
+                "code": 0,
+                "data": [{{
+                    "chain": "sol",
+                    "new_creation": {{
+                        "filter_id": "sol_nc_0123456789abcdef",
+                        "version": "C788E2411CBAA850",
+                        "tokens": [
+                            {{"n":"sol","a":"{mint}","nm":"👍","s":"👍","ts_n":"👍","ts_s":"👍"}}
+                        ]
+                    }}
+                }}]
+            }}"#
+        );
+        let snapshot =
+            parse_trenches_snapshot_response("sol", GmgnApiVersion::V1, &body, None).unwrap();
+        let token = &snapshot.tokens[0];
+        assert_eq!(token.name.as_deref(), Some("👍"));
+        assert_eq!(token.symbol.as_deref(), Some("👍"));
+        assert_eq!(token.trans_name.as_deref(), Some("👍"));
+        assert_eq!(token.trans_symbol.as_deref(), Some("👍"));
+        // GMGN did not send a Chinese-specific translation for this emoji.
+        assert_eq!(token.trans_name_zhcn, None);
+        assert_eq!(token.trans_symbol_zhcn, None);
+    }
+
+    #[test]
+    fn extracts_v2_style_delta_tokens() {
+        let mint_a = sample_mint(11);
+        let mint_b = sample_mint(12);
+        let message = json!({
+            "channel": "trenches_delta",
+            "data": {
+                "fid": "sol_nc_0123456789abcdef",
+                "v": "C788E2411CBAA851",
+                "t": [
+                    {"c": "sol", "a": mint_a, "f": {"nm": "New Coin", "s": "NEW", "ts_n": "New Coin", "ts_s": "NEW", "ts_n_cn": "新币", "ts_s_cn": "新币", "ct": 1797249000, "mc": 12345.0, "hd": 7}},
+                    {"c": "sol", "a": mint_b, "f": {"nm": "Old Coin", "s": "OLD"}}
+                ]
+            }
+        });
+        let records = extract_ws_token_records(&message, "sol");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].mint, mint_a);
+        assert_eq!(records[0].name.as_deref(), Some("New Coin"));
+        assert_eq!(records[0].symbol.as_deref(), Some("NEW"));
+        assert_eq!(records[0].trans_name.as_deref(), Some("New Coin"));
+        assert_eq!(records[0].trans_symbol.as_deref(), Some("NEW"));
+        assert_eq!(records[0].trans_name_zhcn.as_deref(), Some("新币"));
+        assert_eq!(records[0].trans_symbol_zhcn.as_deref(), Some("新币"));
+        assert_eq!(records[0].market_cap, Some(12345.0));
+        assert_eq!(records[0].holder_count, Some(7));
+        assert_eq!(records[1].mint, mint_b);
+    }
+
+    #[test]
+    fn merges_legacy_additions_with_delta_fields() {
+        let mint_a = sample_mint(21);
+        let message = json!({
+            "channel": "trs_delta",
+            "data": {
+                "a": [mint_a, "not-a-mint"],
+                "fid": "rb_nc_0123456789abcdef",
+                "t": [
+                    {"c": "sol", "a": mint_a, "f": {"s": "MERGED", "nm": "Merged Coin"}}
+                ]
+            }
+        });
+        let records = extract_ws_token_records(&message, "sol");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].mint, mint_a);
+        assert_eq!(records[0].symbol.as_deref(), Some("MERGED"));
+        assert_eq!(records[0].name.as_deref(), Some("Merged Coin"));
+    }
+
+    #[test]
+    fn builds_subscription_payload() {
+        let snapshot = GmgnSnapshot {
+            chain: "sol".to_owned(),
+            rg: Some("hk".to_owned()),
+            filter_id: "sol_nc_0123456789abcdef".to_owned(),
+            version: "C788E2411CBAA850".to_owned(),
+            api: GmgnApiVersion::V1,
+            tokens: Vec::new(),
+        };
+        let value = build_subscribe_value(&snapshot, "sol", Some("hk"));
+        assert_eq!(value["action"], "subscribe");
+        assert_eq!(value["channel"], "trenches_delta");
+        assert_eq!(value["f"], "w");
+        assert_eq!(value["id"], "sol_nc_0123456789abcdef");
+        assert_eq!(value["rg"], "hk");
+        assert_eq!(value["data"][0]["chain"], "sol");
+        assert_eq!(value["data"][0]["version"], "C788E2411CBAA850");
+    }
+
+    #[test]
+    fn log_entry_flattens_token_fields() {
+        let entry = GmgnTokenLogEntry {
+            received_at: "2026-12-14T06:32:33.123Z".to_owned(),
+            source: "gmgn:sol".to_owned(),
+            event: "new_token".to_owned(),
+            channel: "trenches_delta".to_owned(),
+            filter_id: Some("sol_nc_0123456789abcdef".to_owned()),
+            snapshot_version: Some("C788E2411CBAA850".to_owned()),
+            token: GmgnToken {
+                chain: Some("sol".to_owned()),
+                mint: sample_mint(31),
+                name: Some("Test".to_owned()),
+                symbol: Some("TST".to_owned()),
+                trans_name: Some("测试".to_owned()),
+                trans_symbol: Some("测试".to_owned()),
+                trans_name_zhcn: Some("测试".to_owned()),
+                trans_symbol_zhcn: Some("测试".to_owned()),
+                launchpad_platform: Some("Pump.fun".to_owned()),
+                created_timestamp: None,
+                creator: None,
+                progress: None,
+                market_cap: None,
+                liquidity: None,
+                holder_count: None,
+            },
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["event"], "new_token");
+        assert_eq!(value["source"], "gmgn:sol");
+        assert!(value["mint"].as_str().is_some());
+        assert_eq!(value["trans_name"], "测试");
+        assert_eq!(value["trans_name_zhcn"], "测试");
+        assert!(value.get("token").is_none());
+        assert!(value.get("created_timestamp").is_none());
+    }
+
+    #[test]
+    fn parses_heartbeat_and_connected_frames() {
+        let connected = json!({
+            "type": "connected",
+            "conn_id": "conn-1",
+            "rg": "hk",
+            "ts": 1797247280145_i64
+        });
+        let meta = parse_ws_connected(&connected).unwrap();
+        assert_eq!(meta.conn_id, "conn-1");
+        assert_eq!(meta.rg, "hk");
+
+        let heartbeat = json!({
+            "channel": "heartbeat",
+            "conn_id": "conn-1",
+            "data": [{"server_ts": 1797247287042_i64, "client_ts": 1797247286747_i64}]
+        });
+        assert_eq!(
+            parse_heartbeat_client_ts(&heartbeat),
+            Some(1_797_247_286_747)
+        );
+    }
+    fn sample_token(mint: String) -> GmgnToken {
+        GmgnToken {
+            chain: Some("sol".to_owned()),
+            mint,
+            name: None,
+            symbol: None,
+            trans_name: None,
+            trans_symbol: None,
+            trans_name_zhcn: None,
+            trans_symbol_zhcn: None,
+            launchpad_platform: None,
+            created_timestamp: None,
+            creator: None,
+            progress: None,
+            market_cap: None,
+            liquidity: None,
+            holder_count: None,
+        }
+    }
+
+    #[test]
+    fn translation_fields_merge_and_report_one_change() {
+        let mint = sample_mint(51);
+        let mut existing = sample_token(mint.clone());
+        existing.name = Some("Stormy Otter".to_owned());
+        existing.symbol = Some("SOSTO".to_owned());
+
+        let mut update = sample_token(mint);
+        update.trans_name_zhcn = Some("风暴水獭".to_owned());
+        update.trans_symbol_zhcn = Some("SOS代币".to_owned());
+
+        assert!(merge_translation_fields(&mut existing, &update));
+        assert_eq!(existing.name.as_deref(), Some("Stormy Otter"));
+        assert_eq!(existing.trans_name_zhcn.as_deref(), Some("风暴水獭"));
+        assert_eq!(existing.trans_symbol_zhcn.as_deref(), Some("SOS代币"));
+        // Applying the same translation again must not produce a second event.
+        assert!(!merge_translation_fields(&mut existing, &update));
+    }
+
+    #[test]
+    fn message_log_entries_use_event_kind() {
+        let token = sample_token(sample_mint(52));
+        let message = GmgnWsMessage {
+            source_name: "gmgn:sol".to_owned(),
+            channel: "trenches_delta".to_owned(),
+            filter_id: "sol_nc_0123456789abcdef".to_owned(),
+            snapshot_version: "C788E2411CBAA850".to_owned(),
+            observed_instant: Instant::now(),
+            wall_utc_ms: 1_797_250_000_000,
+            received_at: "2026-12-14T12:17:50.696Z".to_owned(),
+            event: GmgnEvent::TranslationUpdate,
+            tokens: vec![token],
+        };
+        let entries = message.log_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event, "translation_update");
+        assert_eq!(entries[0].source, "gmgn:sol");
+    }
+}

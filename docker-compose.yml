@@ -1,6 +1,6 @@
 services:
   # ----------------------------------------------------------------------------
-  # Unified single-clock benchmark: multi-Geyser / Solana RPC WS vs OKX WS
+  # Unified single-clock benchmark: multi-Geyser / Solana RPC WS vs OKX/GMGN WS
   #
   # Zero-edit quickstart:
   #   cp geysers.example.json geysers.json
@@ -29,6 +29,8 @@ services:
     command:
       - --okx-mode
       - ${OKX_MODE:-public}
+      - --gmgn-mode
+      - ${GMGN_MODE:-none}
       - --duration
       - ${DURATION:-60}
       - --grace
@@ -84,4 +86,29 @@ services:
     command:
       - --log-path
       - /app/logs/okx_ws.jsonl
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Continuous GMGN trenches WebSocket logger (docker compose --profile tools up -d)
+  # ----------------------------------------------------------------------------
+  gmgn_ws_logger:
+    build: .
+    image: speedtrench:latest
+    profiles: ["tools"]
+    entrypoint: ["gmgn_ws_logger"]
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - GMGN_CHAIN=${GMGN_CHAIN:-sol}
+      - GMGN_LAUNCHPAD_PLATFORMS=${GMGN_LAUNCHPAD_PLATFORMS:-Pump.fun}
+      - GMGN_QUOTE_ADDRESS_TYPES=${GMGN_QUOTE_ADDRESS_TYPES:-4,5,3,1,13,26,0}
+      - GMGN_WS_URL=${GMGN_WS_URL:-}
+      - GMGN_LOG_PATH=/app/logs/gmgn_ws.jsonl
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    volumes:
+      - ./logs:/app/logs
+    command:
+      - --log-path
+      - /app/logs/gmgn_ws.jsonl
     restart: unless-stopped
