@@ -21,7 +21,16 @@
 | `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
 | `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器 |
 | `gmgn_ws_logger` | `src/bin/gmgn_ws_logger.rs` | GMGN 战壕 WebSocket（`trs_ws`）新币订阅与 JSONL 记录器 |
+| `evm_logs_logger` | `src/bin/evm_logs_logger.rs` | 通用 EVM logs 监听器（`--launchpad` 选择解码器） |
+| `evm_pending_logger` | `src/bin/evm_pending_logger.rs` | 通用 EVM pending 交易监听器（`--launchpad` 选择解码器） |
 | `gmgn`（库模块） | `src/gmgn.rs` | GMGN WebSocket/HTTP 协议、快照解析、新币去重与心跳实现 |
+| `fourmeme`（库模块） | `src/fourmeme.rs` | four.meme `TokenCreate` 日志解码器 |
+| `evm_logs`（库模块） | `src/evm_logs.rs` | 通用 `eth_subscribe(logs)` 订阅、filter 合并、解码器 trait/registry 与输出 |
+| `evm_pending`（库模块） | `src/evm_pending.rs` | 通用 `newPendingTransactions` 订阅、解码器 trait/registry 与输出 |
+| `evm_token`（库模块） | `src/evm_token.rs` | pending/logs 共用的新币信息结构 |
+| `fourmeme_pending`（库模块） | `src/fourmeme_pending.rs` | four.meme `createToken` 解码器与 CREATE2 地址推导 |
+| `pending_decoders`（库模块） | `src/pending_decoders.rs` | pending 内置 launchpad 解码器注册表 |
+| `log_decoders`（库模块） | `src/log_decoders.rs` | logs 内置 launchpad 解码器注册表 |
 | GMGN 协议文档 | `docs/gmgn-trs-ws.md` | `trs_ws` 频道、快照、新币识别、翻译字段与实测结论 |
 | `pump_geyser.py` | `pump_geyser.py` | 零依赖 Python 备用脚本 |
 | 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`.env.example` | OKX 订阅负载与多节点示例配置（不含任何真实密钥） |
@@ -35,7 +44,7 @@
 # 运行全部单元测试
 cargo test
 
-# 编译 Release 版本（产出 speedtrench、pump_geyser_parser、okx_ws_logger、gmgn_ws_logger）
+# 编译 Release 版本（产出 speedtrench、pump_geyser_parser、okx_ws_logger、gmgn_ws_logger、evm_logs_logger、evm_pending_logger）
 cargo build --release
 ```
 
@@ -336,9 +345,112 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 
 ---
 
+## 5.1 通用 EVM logs 新币记录器 (`evm_logs_logger`)
+
+通过标准 Ethereum WebSocket JSON-RPC 的 `eth_subscribe(logs)` 订阅事件日志，再交给可插拔的 launchpad 解码器：
+
+```bash
+# 通用入口：选择 fourmeme 解码器
+./target/release/evm_logs_logger \
+  --launchpad fourmeme \
+  --duration 120
+
+# 指定 OKX fullnode BSC WS（能否连通取决于本地网络/代理）
+./target/release/evm_logs_logger \
+  --launchpad fourmeme \
+  --ws-url wss://www.okx.com/fullnode/bsc/discover/ws \
+  --duration 60
+```
+
+结构：
+
+- `src/evm_logs.rs`：链无关的 `eth_subscribe(logs)` 订阅、重连、合并 filter、去重与输出。
+  - `LogLaunchpadDecoder` trait：`id()` / `filter()` / `decode(log)`
+  - `LogFilterSpec`：按地址和 `topic0` 组成的过滤条件，多个解码器的地址/topic 取并集
+  - `LogDecoderRegistry`：按顺序尝试解码器
+- `src/fourmeme.rs`：four.meme `TokenCreate` 日志解码器
+  - 订阅目标为 `TokenManager2`（V2）地址 `0x5c952063c7fc8610ffdb798152d69f0b9550762b`
+  - `topic0 = keccak256("TokenCreate(address,address,uint256,string,string,uint256,uint256,uint256)") = 0x396d5e902b675b032348d3d2e9517ee8f0c4a926603fbc075d3d282ff00cad20`
+  - `TokenCreate` 没有 indexed 参数，`creator` / `token` / `name` / `symbol` 等字段从 `log.data` 解码
+- `src/log_decoders.rs`：内置 launchpad 解码器注册表（当前内置 `fourmeme`）
+- `src/evm_token.rs`：pending/logs 共用的 `NewTokenInfo`、`DecodedNewToken` 数据结构
+- 新增 launchpad 时：实现 `LogLaunchpadDecoder`，返回其地址/topic0 filter，并在 `log_decoders.rs` 注册 `id`；订阅、重连、去重和 JSONL 输出核心不用改。
+
+每条匹配日志输出一行 JSON（大整数用十进制字符串）：
+
+```json
+{"received_at_ms":1765712345678,"received_at":"2026-12-14T08:19:05.678Z","source":"fourmeme:logs","launchpad":"fourmeme","event":"new_token","pending":false,"block_number":139300453,"block_hash":"0x...","transaction_hash":"0x...","log_index":807,"removed":false,"token":"0x63a1beb8d43b67f940159f6795282ae787aaffff","creator":"0x811e57757cc77617268d83d6282e3df47a73b124","name":"Monolith","symbol":"MONO","request_id":"103458063","total_supply":"1000000000000000000000000000","launch_time":"0","launch_fee":"0"}
+```
+
+行为与注意：
+
+- 断线自动指数退避重连（0.5s → 15s），每 20 秒发送 WebSocket Ping，收到服务端 Ping 时回 Pong。
+- 重连后会重新 `eth_subscribe`，默认不补断线期间的日志；需要严格连续的数据时，应记录最后处理的区块，用 `eth_getLogs` 补齐。
+- 订阅的是 four.meme `TokenManager2`（V2）；V1 只覆盖 2024-09-05 之前创建的老币。
+- 只订阅/解码各解码器声明的 `topic0`；four.meme 当前只解码 `TokenCreate`，曲线买卖/迁移事件需要另加 decoder 或 filter。
+- 合并 filter 目前支持所有解码器的 `address` 并集和 `topic0` 并集（地址 × topic0 会做客户端侧复筛）；如果未来某个 launchpad 需要更复杂的 indexed 参数过滤，建议扩展为每个 decoder 独立订阅。
+- OKX 等 RPC 若要求认证或使用非标准 JSON-RPC 推送格式，需要按供应商文档调整请求头/订阅负载；当前实现是标准 EVM JSON-RPC 订阅。
+
+---
+
+## 5.2 通用 EVM pending 交易监听器 (`evm_pending_logger`)
+
+使用 EVM 标准 `eth_subscribe("newPendingTransactions", true)` 获取**完整的 pending 交易对象**，再交给可插拔的 launchpad 解码器：
+
+```bash
+# 通用入口：选择 fourmeme 解码器，运行 120 秒
+./target/release/evm_pending_logger \
+  --launchpad fourmeme \
+  --duration 120
+
+# 多个解码器可用逗号或重复参数（当前仅内置 fourmeme）
+# ./target/release/evm_pending_logger --launchpad fourmeme
+
+# 经 HTTP CONNECT 代理
+./target/release/evm_pending_logger \
+  --launchpad fourmeme \
+  --proxy http://127.0.0.1:7890
+```
+
+当前内置解码器只有 `fourmeme`。
+
+### 结构
+
+- `src/evm_pending.rs`：链无关部分
+  - `newPendingTransactions` full-tx 订阅、重连、心跳、去重
+  - `PendingLaunchpadDecoder` trait
+  - `DecoderRegistry`：按顺序尝试解码器
+  - `NewTokenInfo` 通用字段（token/creator/name/symbol/request_id/total_supply/额外字段）
+  - `PendingNewTokenEvent` 统一输出和 JSONL 写入循环
+- `src/fourmeme_pending.rs`：four.meme launchpad 解码器
+  - 只处理 `tx.to == TokenManager2` 且 selector 为 `0x519ebb10` 的交易
+  - 解码 `createArg` 得到 `requestId`、`salt`、`name`、`symbol`、`totalSupply`
+  - 当前 classic four.meme token 由 factory `0x6e0c4ba9ce0c901f1bba6af55cd66da3b0443ef1` 以 CREATE2 部署，init code 为固定 EIP-1167 clone（init code hash `0x701a364cab6ae8867f16bae0a17fa0b01fe43e0770fa3655f31a03a54262e134`）；用 `createArg` 里的 salt 可在 pending 阶段算出最终 token 地址
+- `src/pending_decoders.rs`：内置 launchpad id 到 decoder 的注册表；新增 launchpad 时只需实现 `PendingLaunchpadDecoder` 并在这里注册，订阅/重连/去重/输出核心不用改。
+
+输出示例（fourmeme 解码器会填满通用字段）：
+
+```json
+{"received_at_ms":1797299228995,"received_at":"2026-12-15T01:47:08.995Z","source":"fourmeme:pending","launchpad":"fourmeme","event":"new_token","pending":true,"tx_hash":"0x04b4a2b174e0659663b69617b2684eaf67efc0be8907d7bf4ba59c714094e816","token":"0xdf52d2918eb8cd86e28fc4bd8ac7b4ec36c6ffff","creator":"0x88395993d8d86717fc45340f8add237dbc5e07d1","name":"Aibaby","symbol":"AiBaby","request_id":"103459649","total_supply":"1000000000000000000000000000"}
+```
+
+`NewTokenInfo` 的字段都是可选的：某个 launchpad 拿不到 token 地址或 `requestId` 时会省略该字段；解码器可通过 `extra` 输出自己的额外字段。
+
+限制和注意：
+
+- **这是预测事件**：交易可能 revert、被替换或永远不进块，token 地址也不代表最终一定部署成功；
+- 通用引擎只处理直接调用目标合约的交易；如果 launchpad 通过 router/合约转发创建交易，需要对应解码器自行处理或扩展；
+- 需要节点支持 `newPendingTransactions` 的 `fullTx=true` 参数（PublicNode、NodeReal 的 BSC 端点实测支持）；若节点只返回 tx hash，程序会告警并忽略；
+- four.meme 的地址推导依赖当前 token factory/implementation；如果升级合约，需要更新 fourmeme 解码器常量；
+- 图片、描述、社交链接等链下元数据仍需用 `requestId` 查询 four.meme API；
+- 订阅 `newPendingTransactions` 会收到链上所有 pending 交易，消息量较大，建议使用自建节点或支持该订阅的专用节点；
+- pending 订阅的质量高度依赖节点的 txpool 可见性：实测 PublicNode 的 pending 流可能漏掉部分 `createToken` 交易，且通知时间有时会晚于区块里的 `TokenCreate` 日志；NodeReal 公共端点的样本中多数 pending 通知早于确认日志，但同样可能漏交易。生产环境建议自建节点并先对比 pending 与 `TokenCreate` 的覆盖率、提前量。
+
+---
+
 ## 6. Docker / Docker Compose 快速运行
 
-仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger` 四个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
+仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger`、`evm_logs_logger`、`evm_pending_logger` 六个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
 
 ### Git `pre-push` Docker 校验钩子
 
@@ -373,7 +485,7 @@ cat ./logs/summary.json
    - `GMGN_MODE=none`：`none` | `trenches`；设为 `trenches` 时基准测试会同时接入 GMGN 战壕 WS（详细参数见第 5 节）
    - `GMGN_CHAIN=sol`：`sol` | `bsc` | `robinhood`；默认过滤按链自动选择，其他链需显式指定过滤参数
    - `SPEEDTRENCH_PROXY=http://host.docker.internal:7890`：可选 HTTP CONNECT 代理
-3. 重新运行 `docker compose up -d`（如需后台长期运行独立工具，使用 `docker compose --profile tools up -d pump_geyser_parser okx_ws_logger gmgn_ws_logger`）。
+3. 重新运行 `docker compose up -d`（如需后台长期运行独立工具，使用 `docker compose --profile tools up -d pump_geyser_parser okx_ws_logger gmgn_ws_logger evm_logs_logger evm_pending_logger`）。
 
 > 提示：如需额外生成离线 HTML 报告，仍可手动传入可选参数 `--html-out /app/logs/report.html`（如 `docker compose run --rm speedtrench --duration 60 --summary-out /app/logs/summary.json --html-out /app/logs/report.html`）。如需指定宿主机 UID/GID，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中配置 `user:`。
 

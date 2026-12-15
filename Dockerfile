@@ -21,6 +21,8 @@ RUN mkdir -p src/bin \
     && printf 'fn main() {}\n' > src/bin/pump_geyser_parser.rs \
     && printf 'fn main() {}\n' > src/bin/okx_ws_logger.rs \
     && printf 'fn main() {}\n' > src/bin/gmgn_ws_logger.rs \
+    && printf 'fn main() {}\n' > src/bin/evm_pending_logger.rs \
+    && printf 'fn main() {}\n' > src/bin/evm_logs_logger.rs \
     && cargo build --release --locked --bins \
     && rm -rf src
 
@@ -32,7 +34,9 @@ RUN touch src/lib.rs src/bin/*.rs \
     && target/release/speedtrench --help | grep -q -- '--geyser' \
     && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
     && target/release/okx_ws_logger --help | grep -q -- '--ws-url' \
-    && target/release/gmgn_ws_logger --help | grep -q -- '--chain'
+    && target/release/gmgn_ws_logger --help | grep -q -- '--chain' \
+    && target/release/evm_pending_logger --help | grep -q -- '--launchpad' \
+    && target/release/evm_logs_logger --help | grep -q -- '--launchpad'
 
 # ------------------------------------------------------------------------------
 # Stage 2: Test target (`docker build --target tester .`)
@@ -56,6 +60,8 @@ COPY --from=builder /usr/src/speedtrench/target/release/speedtrench /usr/local/b
 COPY --from=builder /usr/src/speedtrench/target/release/pump_geyser_parser /usr/local/bin/pump_geyser_parser
 COPY --from=builder /usr/src/speedtrench/target/release/okx_ws_logger /usr/local/bin/okx_ws_logger
 COPY --from=builder /usr/src/speedtrench/target/release/gmgn_ws_logger /usr/local/bin/gmgn_ws_logger
+COPY --from=builder /usr/src/speedtrench/target/release/evm_pending_logger /usr/local/bin/evm_pending_logger
+COPY --from=builder /usr/src/speedtrench/target/release/evm_logs_logger /usr/local/bin/evm_logs_logger
 
 COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json ./
 

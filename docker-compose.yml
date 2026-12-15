@@ -110,3 +110,55 @@ services:
       - --log-path
       - /app/logs/gmgn_ws.jsonl
     restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Generic EVM logs logger with pluggable launchpad decoders
+  # (docker compose --profile tools up -d)
+  # ----------------------------------------------------------------------------
+  evm_logs_logger:
+    build: .
+    image: speedtrench:latest
+    profiles: ["tools"]
+    entrypoint: ["evm_logs_logger"]
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - EVM_LOGS_WS_URL=${EVM_LOGS_WS_URL:-}
+      - EVM_LOGS_LAUNCHPADS=${EVM_LOGS_LAUNCHPADS:-fourmeme}
+      - EVM_LOGS_LOG_PATH=/app/logs/evm_logs.jsonl
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    volumes:
+      - ./logs:/app/logs
+    command:
+      - --launchpad
+      - ${EVM_LOGS_LAUNCHPADS:-fourmeme}
+      - --log-path
+      - /app/logs/evm_logs.jsonl
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Generic EVM pending transaction logger with pluggable launchpad decoders
+  # (docker compose --profile tools up -d)
+  # ----------------------------------------------------------------------------
+  evm_pending_logger:
+    build: .
+    image: speedtrench:latest
+    profiles: ["tools"]
+    entrypoint: ["evm_pending_logger"]
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - EVM_PENDING_WS_URL=${EVM_PENDING_WS_URL:-}
+      - EVM_PENDING_LAUNCHPADS=${EVM_PENDING_LAUNCHPADS:-fourmeme}
+      - EVM_PENDING_LOG_PATH=/app/logs/evm_pending.jsonl
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    volumes:
+      - ./logs:/app/logs
+    command:
+      - --launchpad
+      - ${EVM_PENDING_LAUNCHPADS:-fourmeme}
+      - --log-path
+      - /app/logs/evm_pending.jsonl
+    restart: unless-stopped
