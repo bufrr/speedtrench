@@ -300,7 +300,7 @@ fn handle_event(
         instruction: Some(obs.event.coin.instruction.to_string()),
         name: Some(obs.event.coin.name.clone()),
         symbol: Some(obs.event.coin.symbol.clone()),
-        okx_create_time_ms: None,
+        okx_send_timestamp_ms: None,
     };
 
     if let Some(outcome) = tracker.record(

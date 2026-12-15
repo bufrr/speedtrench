@@ -778,7 +778,7 @@ fn process_event(
                 instruction: Some(obs.event.coin.instruction.to_string()),
                 name: Some(obs.event.coin.name.clone()),
                 symbol: Some(obs.event.coin.symbol.clone()),
-                okx_create_time_ms: None,
+                okx_send_timestamp_ms: None,
             };
 
             if let Some(outcome) = tracker.record(
@@ -829,7 +829,7 @@ fn process_event(
                 instruction: Some(obs.event.token.launchpad.to_string()),
                 name: Some(obs.event.token.name.clone()),
                 symbol: Some(obs.event.token.symbol.clone()),
-                okx_create_time_ms: None,
+                okx_send_timestamp_ms: None,
             };
 
             if let Some(outcome) = tracker.record(
@@ -887,7 +887,7 @@ fn process_event(
                     instruction: None,
                     name: hit.name.clone(),
                     symbol: hit.symbol.clone(),
-                    okx_create_time_ms: hit.create_time_ms,
+                    okx_send_timestamp_ms: hit.send_timestamp_ms,
                 };
                 if let Some(outcome) = tracker.record(
                     &msg.source_name,
@@ -942,7 +942,7 @@ fn process_event(
                     instruction: None,
                     name: entry.token.name.clone(),
                     symbol: entry.token.symbol.clone(),
-                    okx_create_time_ms: None,
+                    okx_send_timestamp_ms: None,
                 };
                 if let Some(outcome) = tracker.record(
                     &entry.source,

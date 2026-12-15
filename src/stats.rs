@@ -23,7 +23,7 @@ pub struct ObservationMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub okx_create_time_ms: Option<i64>,
+    pub okx_send_timestamp_ms: Option<i64>,
 }
 
 /// Runtime telemetry updates emitted by Geyser gRPC, Solana RPC WS, and OKX WS workers.
@@ -130,7 +130,7 @@ pub struct TokenSourceArrival {
     pub delta_from_first_ms: f64,
     pub is_fastest: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub okx_create_time_ms: Option<i64>,
+    pub okx_send_timestamp_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,7 +158,7 @@ pub struct BenchmarkSummary {
     pub total_unique_mints: usize,
     pub sources: Vec<SourceStats>,
     pub pairwise: Vec<PairwiseStats>,
-    pub okx_create_time_vs_geyser: Vec<PairwiseStats>,
+    pub okx_send_timestamp_vs_observation: Vec<PairwiseStats>,
     pub tokens: Vec<TokenArrivalRow>,
 }
 
@@ -403,25 +403,42 @@ impl LatencyTracker {
             }
         }
 
-        let mut okx_create_time_vs_geyser = Vec::new();
+        let mut okx_send_timestamp_vs_observation = Vec::new();
         for &okx in &okx_sources {
-            for &geyser in &geyser_sources {
+            for &other in &geyser_sources {
                 let mut deltas = Vec::new();
                 for obs_map in self.per_mint.values() {
-                    if let (Some(g_obs), Some(o_obs)) = (obs_map.get(geyser), obs_map.get(okx))
-                        && let Some(create_ms) = o_obs.meta.okx_create_time_ms
+                    if let (Some(g_obs), Some(o_obs)) = (obs_map.get(other), obs_map.get(okx))
+                        && let Some(send_ms) = o_obs.meta.okx_send_timestamp_ms
                     {
-                        deltas.push((create_ms - g_obs.wall_utc_ms) as f64);
+                        deltas.push((send_ms - g_obs.wall_utc_ms) as f64);
                     }
                 }
                 if let Some(stats) = compute_pairwise_from_deltas(
-                    geyser,
+                    other,
                     okx,
-                    format!("{okx}[createTime] - {geyser}"),
+                    format!("{okx}[sendTimestamp] - {other}"),
                     &deltas,
                 ) {
-                    okx_create_time_vs_geyser.push(stats);
+                    okx_send_timestamp_vs_observation.push(stats);
                 }
+            }
+
+            let mut delivery_deltas = Vec::new();
+            for obs_map in self.per_mint.values() {
+                if let Some(o_obs) = obs_map.get(okx)
+                    && let Some(send_ms) = o_obs.meta.okx_send_timestamp_ms
+                {
+                    delivery_deltas.push((o_obs.wall_utc_ms - send_ms) as f64);
+                }
+            }
+            if let Some(stats) = compute_pairwise_from_deltas(
+                &format!("{okx}[sendTimestamp]"),
+                okx,
+                format!("{okx} - {okx}[sendTimestamp]"),
+                &delivery_deltas,
+            ) {
+                okx_send_timestamp_vs_observation.push(stats);
             }
         }
 
@@ -467,7 +484,7 @@ impl LatencyTracker {
                             observed_at: obs.wall_utc_rfc3339.clone(),
                             delta_from_first_ms,
                             is_fastest: obs.instant == fastest_obs.instant,
-                            okx_create_time_ms: obs.meta.okx_create_time_ms,
+                            okx_send_timestamp_ms: obs.meta.okx_send_timestamp_ms,
                         });
                     }
                 }
@@ -498,7 +515,7 @@ impl LatencyTracker {
             total_unique_mints,
             sources,
             pairwise,
-            okx_create_time_vs_geyser,
+            okx_send_timestamp_vs_observation,
             tokens,
         }
     }
@@ -645,12 +662,12 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
         write_pairwise_table(&mut out, &summary.pairwise);
     }
 
-    if !summary.okx_create_time_vs_geyser.is_empty() {
+    if !summary.okx_send_timestamp_vs_observation.is_empty() {
         let _ = writeln!(
             out,
-            "\n### OKX createTime vs Geyser Observation (Wall-Clock UTC, ms)"
+            "\n### OKX sendTimestamp vs Observation (Wall-Clock UTC, ms)"
         );
-        write_pairwise_table(&mut out, &summary.okx_create_time_vs_geyser);
+        write_pairwise_table(&mut out, &summary.okx_send_timestamp_vs_observation);
     }
 
     out
@@ -788,7 +805,7 @@ mod tests {
             wall0 + 350,
             "2026-12-14T06:32:30.350Z".to_owned(),
             ObservationMeta {
-                okx_create_time_ms: Some(wall0 + 50),
+                okx_send_timestamp_ms: Some(wall0 + 200),
                 ..Default::default()
             },
             true,
@@ -867,12 +884,19 @@ mod tests {
             .unwrap();
         assert!((o_fast.p50_ms - 350.0).abs() < 0.01);
 
-        let ct_fast = summary
-            .okx_create_time_vs_geyser
+        let st_fast = summary
+            .okx_send_timestamp_vs_observation
             .iter()
-            .find(|p| p.label == "okx:ipublic[createTime] - geyser:fast")
+            .find(|p| p.label == "okx:ipublic[sendTimestamp] - geyser:fast")
             .unwrap();
-        assert!((ct_fast.p50_ms - 50.0).abs() < 0.01);
+        assert!((st_fast.p50_ms - 200.0).abs() < 0.01);
+
+        let st_delivery = summary
+            .okx_send_timestamp_vs_observation
+            .iter()
+            .find(|p| p.label == "okx:ipublic - okx:ipublic[sendTimestamp]")
+            .unwrap();
+        assert!((st_delivery.p50_ms - 150.0).abs() < 0.01);
 
         let md = format_summary_markdown(&summary);
         assert!(md.contains("solana-rpc-ws"));

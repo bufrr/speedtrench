@@ -10,7 +10,7 @@
   - 同一进程共享单调时钟（`std::time::Instant`），与 OKX BSC（`chainIndex: "56"`）、GMGN BSC 实时配对（所有 EVM `0x...` 地址统一归一化为小写），输出最近秩 `Min / P25 / P50 / P75 / P90 / Max / Avg`、胜率与漏报统计。
 - **OKX WebSocket 新币推送记录与对比**：同时支持 `dex-market-memepump-new-token`（`ipublic`，支持 Solana `501` 与 BSC `56`）与 `dex-market-meme-token-private`（`iprivate`），内置 25 秒 `ping`/`pong` 心跳与 RTT 采样。
 - **GMGN 战壕 WebSocket 新币订阅**：支持 `wss://ws.gmgn.ai/trs_ws`（`trenches_delta` / `trs_delta`），先拉取 `trenches_rank` 快照拿到 `filter_id`、`version` 与初始代币，再按 `new_creation` 实时增量订阅并输出去重后的新币信息。
-- **实时测速 + 自包含 CSP 安全 HTML 报告**：一键输出 `OKX/GMGN − 各节点`、`OKX createTime − 各节点` 与 `节点 B − 节点 A` 延迟矩阵，支持导出 JSON 摘要与零外部 CDN、零 `<script>`、零 `on*=` 的离线静态 HTML 报告（内联 CSS + 内联 SVG 水平条形图 + 节点状态/RTT/覆盖率表 + 逐代币到达时间矩阵），且自动将代理 IP 掩码为 `/24`（不暴露凭据与端口）。
+- **实时测速 + 自包含 CSP 安全 HTML 报告**：一键输出 `OKX/GMGN − 各节点`、`OKX sendTimestamp − 各节点` 与 `节点 B − 节点 A` 延迟矩阵，支持导出 JSON 摘要与零外部 CDN、零 `<script>`、零 `on*=` 的离线静态 HTML 报告（内联 CSS + 内联 SVG 水平条形图 + 节点状态/RTT/覆盖率表 + 逐代币到达时间矩阵），且自动将代理 IP 掩码为 `/24`（不暴露凭据与端口）。
 - **HTTP CONNECT 代理支持**：通过 `--proxy http://host:port`（或 `SPEEDTRENCH_PROXY`）统一代理 Yellowstone gRPC、Solana/BSC RPC WS、OKX 与 GMGN 连接，方便经香港等出口节点实测。
 
 ---
@@ -237,7 +237,7 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 生成的 HTML 报告为**完全自包含、CSP 安全的静态单文件**（零外部 CDN、零 `<script>`、零 `on*=` 事件属性、所有链上代币名称/符号严格 HTML 转义），包含：
 - 顶部 KPI 概览（测试时长、唯一新币数、活跃源数、最高覆盖率、脱敏后的路由/代理 `/24` 信息）
 - 成对延迟分布内联 SVG 水平条形图（`P50` 柱 + `P25–P90` 须线）与 `Min / P25 / P50 / P75 / P90 / Max / Avg / 胜率` 矩阵表
-- `OKX createTime − 节点` UTC 墙钟对比表（如有 OKX 源）
+- `OKX sendTimestamp − 节点` 与 `OKX 接收 − sendTimestamp` UTC 墙钟对比表（如有 OKX 源）
 - 各数据源连接协议、状态、Ping/Connect RTT、原始事件数、覆盖率与漏报统计表（含 SVG 覆盖率图）
 - 逐代币到达时间线矩阵（标出每枚新币的最快源 `★` 与其余源的相对延迟 `+XX.X ms`）
 

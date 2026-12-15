@@ -52,7 +52,7 @@ pub struct OkxWsLogEntry {
 pub struct OkxMintHit {
     pub channel: Option<String>,
     pub mint: String,
-    pub create_time_ms: Option<i64>,
+    pub send_timestamp_ms: Option<i64>,
     pub symbol: Option<String>,
     pub name: Option<String>,
 }
@@ -75,7 +75,7 @@ pub fn extract_solana_mints(raw_text: &str) -> Vec<OkxMintHit> {
 /// Extract new-token hits for `chain` (Solana `501` or BSC `56`) from an OKX WS JSON payload.
 ///
 /// Supports both:
-/// - `dex-market-memepump-new-token` (`data[].ca` + `data[].createTime`)
+/// - `dex-market-memepump-new-token` (`data[].ca` + `data[].sendTimestamp`)
 /// - `dex-market-meme-token-private` (`tokenContractAddress` / `ca` / `tokenAddress`, flat or nested)
 pub fn extract_mints_for_chain(raw_text: &str, chain: Chain) -> Vec<OkxMintHit> {
     let trimmed = raw_text.trim();
@@ -100,6 +100,7 @@ pub fn extract_mints_for_chain(raw_text: &str, chain: Chain) -> Vec<OkxMintHit> 
         .and_then(Value::as_str)
         .map(str::to_owned);
     let arg_chain = arg.and_then(extract_chain_id);
+    let root_send_ts = extract_send_timestamp_ms(obj);
 
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -108,6 +109,7 @@ pub fn extract_mints_for_chain(raw_text: &str, chain: Chain) -> Vec<OkxMintHit> 
         chain,
         channel.as_deref(),
         arg_chain.as_deref(),
+        root_send_ts,
         &mut seen,
         &mut out,
     );
@@ -119,32 +121,41 @@ fn collect_mints_from_value(
     target_chain: Chain,
     channel: Option<&str>,
     inherited_chain: Option<&str>,
+    inherited_send_ts: Option<i64>,
     seen: &mut HashSet<String>,
     out: &mut Vec<OkxMintHit>,
 ) {
     match val {
         Value::Array(items) => {
             for item in items {
-                collect_mints_from_value(item, target_chain, channel, inherited_chain, seen, out);
+                collect_mints_from_value(
+                    item,
+                    target_chain,
+                    channel,
+                    inherited_chain,
+                    inherited_send_ts,
+                    seen,
+                    out,
+                );
             }
         }
         Value::Object(map) => {
             let local_chain = extract_chain_id(map);
             let effective_chain = local_chain.as_deref().or(inherited_chain);
+            let effective_send_ts = extract_send_timestamp_ms(map).or(inherited_send_ts);
 
             if let Some(raw_addr) = extract_mint_address(map)
                 && is_chain_allowed(effective_chain, target_chain)
                 && let Some(mint) = target_chain.normalize_token_address(&raw_addr)
                 && seen.insert(mint.clone())
             {
-                let create_time_ms = extract_timestamp_ms(map);
                 let symbol =
                     extract_non_empty_str(map, &["symbol", "smbl", "tokenSymbol", "ticker"]);
                 let name = extract_non_empty_str(map, &["name", "tokenName"]);
                 out.push(OkxMintHit {
                     channel: channel.map(str::to_owned),
                     mint,
-                    create_time_ms,
+                    send_timestamp_ms: effective_send_ts,
                     symbol,
                     name,
                 });
@@ -167,6 +178,7 @@ fn collect_mints_from_value(
                         target_chain,
                         channel,
                         effective_chain,
+                        effective_send_ts,
                         seen,
                         out,
                     );
@@ -219,29 +231,18 @@ fn extract_non_empty_str(map: &serde_json::Map<String, Value>, keys: &[&str]) ->
     None
 }
 
-fn extract_timestamp_ms(map: &serde_json::Map<String, Value>) -> Option<i64> {
-    for key in [
-        "createTime",
-        "createdTime",
-        "createTimestamp",
-        "createdAt",
-        "ts",
-    ] {
-        if let Some(v) = map.get(key) {
-            let parsed = match v {
-                Value::Number(n) => n.as_i64(),
-                Value::String(s) => s.trim().parse::<i64>().ok(),
-                _ => None,
-            };
-            if let Some(ts) = parsed {
-                if ts >= 1_000_000_000_000 {
-                    return Some(ts);
-                }
-                if ts >= 1_000_000_000 {
-                    return Some(ts * 1000);
-                }
-            }
-        }
+fn extract_send_timestamp_ms(map: &serde_json::Map<String, Value>) -> Option<i64> {
+    let v = map.get("sendTimestamp")?;
+    let parsed = match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    if parsed >= 1_000_000_000_000 {
+        return Some(parsed);
+    }
+    if parsed >= 1_000_000_000 {
+        return Some(parsed * 1000);
     }
     None
 }
@@ -558,9 +559,9 @@ mod tests {
             r#"{{
                 "arg": {{ "channel": "dex-market-memepump-new-token", "chainIndex": "501" }},
                 "data": [
-                    {{ "ca": "{m1}", "createTime": "1734157953123", "symbol": "ALPHA", "name": "Alpha Coin" }},
-                    {{ "ca": "{m2}", "createTime": 1734157954000, "symbol": "BETA", "name": "Beta Coin" }},
-                    {{ "ca": "{m1}", "createTime": "1734157953999" }}
+                    {{ "ca": "{m1}", "createTime": "1734157953000", "sendTimestamp": "1734157953123", "symbol": "ALPHA", "name": "Alpha Coin" }},
+                    {{ "ca": "{m2}", "createTime": "1734157953000", "sendTimestamp": 1734157954000, "symbol": "BETA", "name": "Beta Coin" }},
+                    {{ "ca": "{m1}", "sendTimestamp": "1734157953999" }}
                 ]
             }}"#
         );
@@ -572,12 +573,12 @@ mod tests {
             Some("dex-market-memepump-new-token")
         );
         assert_eq!(hits[0].mint, m1);
-        assert_eq!(hits[0].create_time_ms, Some(1_734_157_953_123));
+        assert_eq!(hits[0].send_timestamp_ms, Some(1_734_157_953_123));
         assert_eq!(hits[0].symbol.as_deref(), Some("ALPHA"));
         assert_eq!(hits[0].name.as_deref(), Some("Alpha Coin"));
 
         assert_eq!(hits[1].mint, m2);
-        assert_eq!(hits[1].create_time_ms, Some(1_734_157_954_000));
+        assert_eq!(hits[1].send_timestamp_ms, Some(1_734_157_954_000));
     }
 
     #[test]
@@ -594,8 +595,8 @@ mod tests {
                     {{
                         "chainId": "501",
                         "list": [
-                            {{ "tokenContractAddress": "{m_sol_1}", "createTime": "1734157960500", "tokenSymbol": "PRIV1", "tokenName": "Private One" }},
-                            {{ "tokenAddress": "{m_sol_2}", "createdTime": 1734157961 }}
+                            {{ "tokenContractAddress": "{m_sol_1}", "createTime": "1734157960000", "sendTimestamp": "1734157960500", "tokenSymbol": "PRIV1", "tokenName": "Private One" }},
+                            {{ "tokenAddress": "{m_sol_2}", "createTime": "1734157961000" }}
                         ]
                     }},
                     {{ "chainIndex": "501", "ca": "{m_sol_3}", "symbol": "PRIV3" }},
@@ -608,12 +609,12 @@ mod tests {
         let hits = extract_solana_mints(&msg);
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].mint, m_sol_1);
-        assert_eq!(hits[0].create_time_ms, Some(1_734_157_960_500));
+        assert_eq!(hits[0].send_timestamp_ms, Some(1_734_157_960_500));
         assert_eq!(hits[0].symbol.as_deref(), Some("PRIV1"));
         assert_eq!(hits[0].name.as_deref(), Some("Private One"));
 
         assert_eq!(hits[1].mint, m_sol_2);
-        assert_eq!(hits[1].create_time_ms, Some(1_734_157_961_000));
+        assert_eq!(hits[1].send_timestamp_ms, None);
 
         assert_eq!(hits[2].mint, m_sol_3);
     }
@@ -645,8 +646,8 @@ mod tests {
             r#"{{
                 "arg": {{ "channel": "dex-market-memepump-new-token", "chainIndex": "56" }},
                 "data": [
-                    {{ "ca": "0x06C7aaB740eab3f24acbc1137977ce3ac21b7777", "chain": "56", "createTime": "1797323497000", "name": "吉羊羊", "smbl": "JYY" }},
-                    {{ "ca": "{sol_mint}", "chain": "501", "createTime": "1797323498000", "smbl": "SOLONLY" }}
+                    {{ "ca": "0x06C7aaB740eab3f24acbc1137977ce3ac21b7777", "chain": "56", "createTime": "1797323497000", "sendTimestamp": 1797323497820, "name": "吉羊羊", "smbl": "JYY" }},
+                    {{ "ca": "{sol_mint}", "chain": "501", "createTime": "1797323498000", "sendTimestamp": 1797323498111, "smbl": "SOLONLY" }}
                 ]
             }}"#
         );
@@ -654,7 +655,7 @@ mod tests {
         let hits = extract_mints_for_chain(&msg, Chain::Bsc);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].mint, "0x06c7aab740eab3f24acbc1137977ce3ac21b7777");
-        assert_eq!(hits[0].create_time_ms, Some(1_797_323_497_000));
+        assert_eq!(hits[0].send_timestamp_ms, Some(1_797_323_497_820));
         assert_eq!(hits[0].symbol.as_deref(), Some("JYY"));
         assert_eq!(hits[0].name.as_deref(), Some("吉羊羊"));
 

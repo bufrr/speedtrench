@@ -286,20 +286,20 @@ footer {{
     }
     let _ = writeln!(html, "  </section>");
 
-    // Optional OKX createTime vs Geyser section
-    if !summary.okx_create_time_vs_geyser.is_empty() {
+    // Optional OKX sendTimestamp vs Observation section
+    if !summary.okx_send_timestamp_vs_observation.is_empty() {
         let _ = writeln!(
             html,
             r#"  <section class="card">
-    <h2>OKX createTime vs Geyser Observation (Wall-Clock UTC)</h2>
-    <p class="note">Wall-clock difference <code>OKX createTime - Geyser UTC arrival</code> in milliseconds (subject to clock offset between host UTC and OKX server timestamp).</p>"#
+    <h2>OKX sendTimestamp vs Observation (Wall-Clock UTC)</h2>
+    <p class="note">Wall-clock difference <code>OKX sendTimestamp - source UTC arrival</code> and <code>OKX UTC arrival - OKX sendTimestamp</code> in milliseconds (subject to clock offset between host UTC and OKX server timestamp).</p>"#
         );
         let _ = writeln!(
             html,
             r#"    <div class="chart-wrap">{}</div>"#,
-            render_pairwise_svg(&summary.okx_create_time_vs_geyser)
+            render_pairwise_svg(&summary.okx_send_timestamp_vs_observation)
         );
-        render_pairwise_table(&mut html, &summary.okx_create_time_vs_geyser);
+        render_pairwise_table(&mut html, &summary.okx_send_timestamp_vs_observation);
         let _ = writeln!(html, "  </section>");
     }
 
@@ -824,7 +824,7 @@ mod tests {
             wall0 + 245,
             "2026-12-14T06:32:30.245Z".to_owned(),
             ObservationMeta {
-                okx_create_time_ms: Some(wall0 + 40),
+                okx_send_timestamp_ms: Some(wall0 + 180),
                 ..Default::default()
             },
             true,
@@ -869,6 +869,6 @@ mod tests {
         assert!(html.contains("MintEvil111"));
         assert!(html.contains("401000001"));
         assert!(html.contains("create_v2"));
-        assert!(html.contains("OKX createTime vs Geyser Observation"));
+        assert!(html.contains("OKX sendTimestamp vs Observation"));
     }
 }
