@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Skip check when git push only deletes remote refs.
+if [[ ! -t 0 ]]; then
+  has_non_delete=0
+  saw_line=0
+  while read -r _local_ref local_oid _remote_ref _remote_oid; do
+    [[ -z "${local_oid:-}" ]] && continue
+    saw_line=1
+    if [[ "$local_oid" != "0000000000000000000000000000000000000000" ]]; then
+      has_non_delete=1
+      break
+    fi
+  done
+  if [[ "$saw_line" -eq 1 && "$has_non_delete" -eq 0 ]]; then
+    echo "[pre-push] remote ref deletion only; skipping Docker check."
+    exit 0
+  fi
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  DOCKER=(docker)
+elif command -v sudo >/dev/null 2>&1 && command -v docker >/dev/null 2>&1 && sudo -n docker info >/dev/null 2>&1; then
+  DOCKER=(sudo -n docker)
+else
+  echo "[pre-push] ERROR: Docker daemon is not accessible (tried 'docker' and 'sudo -n docker')." >&2
+  echo "[pre-push] Ensure Docker is running and your user has permission (or passwordless sudo for docker)." >&2
+  exit 1
+fi
+
+IMAGE_TAG="speedtrench:pre-push-$$"
+cleanup() {
+  "${DOCKER[@]}" rmi -f "$IMAGE_TAG" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "[pre-push] 1/3 Building Dockerfile tester stage (release build + cargo test --release --locked)..."
+"${DOCKER[@]}" build --target tester .
+
+echo "[pre-push] 2/3 Building Dockerfile runtime image (${IMAGE_TAG})..."
+"${DOCKER[@]}" build -t "$IMAGE_TAG" .
+
+echo "[pre-push] 3/3 Smoke-testing all runtime binaries inside container..."
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" --help | grep -q -- '--gmgn-mode'
+"${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -q -- '--geyser'
+"${DOCKER[@]}" run --rm --entrypoint okx_ws_logger "$IMAGE_TAG" --help | grep -q -- '--ws-url'
+"${DOCKER[@]}" run --rm --entrypoint gmgn_ws_logger "$IMAGE_TAG" --help | grep -q -- '--chain'
+
+if [[ "${SPEEDTRENCH_PRE_PUSH_LIVE:-0}" == "1" ]]; then
+  echo "[pre-push] Running optional live GMGN container check (8s)..."
+  run_args=(run --rm --entrypoint gmgn_ws_logger)
+  if [[ -n "${SPEEDTRENCH_PROXY:-}" ]]; then
+    run_args+=(-e SPEEDTRENCH_PROXY)
+  fi
+  "${DOCKER[@]}" "${run_args[@]}" "$IMAGE_TAG" --duration 8 --no-log-file
+fi
+
+echo "[pre-push] Docker verification passed."

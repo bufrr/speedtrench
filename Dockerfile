@@ -5,10 +5,10 @@
 # ------------------------------------------------------------------------------
 FROM rust:1-slim-bookworm AS builder
 
-# Native toolchain for `ring`, `zstd-sys`, and `btls-sys` (BoringSSL) across amd64 & arm64
+# Native toolchain for `ring`, `zstd-sys`, and `btls-sys` (BoringSSL + bindgen) across amd64 & arm64
 # (yellowstone-grpc-proto bundles vendored protoc).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config cmake \
+    && apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config cmake git clang libclang-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/speedtrench
@@ -35,12 +35,19 @@ RUN touch src/lib.rs src/bin/*.rs \
     && target/release/gmgn_ws_logger --help | grep -q -- '--chain'
 
 # ------------------------------------------------------------------------------
-# Stage 2: Minimal Runtime
+# Stage 2: Test target (`docker build --target tester .`)
+# ------------------------------------------------------------------------------
+FROM builder AS tester
+COPY geysers.example.json ./
+RUN cargo test --release --locked
+
+# ------------------------------------------------------------------------------
+# Stage 3: Minimal Runtime
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -315,13 +315,21 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 6. 增量帧形如 `{"channel":"trenches_delta","data":{"fid":"...","v":"...","t":[{"c":"sol","a":"<mint>","f":{...}}]}}`。工具以初始快照为基线，只把之后首次出现的地址作为新币输出，并对同一帧内重复地址去重；断线重连后会重新拉取快照并继续以新快照为基线。
 7. 代币记录里的翻译字段位于 `ts_n` / `ts_s` / `ts_n_cn` / `ts_s_cn`（对应 `trans_name` / `trans_symbol` / `trans_name_zhcn` / `trans_symbol_zhcn`）。它们通常不在该地址首次出现的新币帧里，而是在后续更新帧到达；记录器会额外输出 `event:"translation_update"` 记录。若 GMGN 没有为该代币提供翻译（例如纯 emoji 名称），则 `_cn` 字段不存在。
 
-> 说明：GMGN 的 HTTP 接口有时会因非浏览器 TLS/HTTP 指纹返回 Cloudflare 403。工具会先尝试 reqwest，遇到 401/403 或 Cloudflare 挑战页时自动改用本机 `curl` 重试（Docker 运行时镜像已安装 `curl`）。如果 `curl` 也不可用，请安装 curl 或使用可访问的网络/HTTP 代理。
+> 说明：GMGN 的 HTTP 快照接口（`trenches_rank`）通过内置的 `wreq`（BoringSSL `Chrome131` TLS/HTTP2 指纹模拟）原生请求，无需外部 `curl` 回退；如出口网络受限可配合 `--proxy` / `SPEEDTRENCH_PROXY` 使用。
 
 ---
 
 ## 6. Docker / Docker Compose 快速运行
 
-仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger` 四个二进制，并安装 `curl` 供 GMGN HTTP 快照回退）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
+仓库提供多阶段构建的 `Dockerfile`（`rust:1-slim-bookworm` 构建并校验产物 → `debian:bookworm-slim` 运行时，内置 `speedtrench`、`pump_geyser_parser`、`okx_ws_logger`、`gmgn_ws_logger` 四个二进制）与 `docker-compose.yml`（默认仅输出 JSON 报告 `./logs/summary.json`，不生成 HTML）。
+
+### Git `pre-push` Docker 校验钩子
+
+仓库内置 [`.githooks/pre-push`](.githooks/pre-push)，会在 `git push` 之前自动用 Docker 构建并运行单元测试与容器二进制冒烟校验。新克隆仓库可执行以下命令启用：
+
+```bash
+git config core.hooksPath .githooks
+```
 
 ### 三行命令零修改直接运行
 

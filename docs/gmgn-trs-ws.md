@@ -314,13 +314,11 @@ jq -c 'select(.event=="translation_update")' logs/gmgn_ws.jsonl
 
 ## 7. HTTP 访问与 Cloudflare
 
-GMGN 的 HTTP 接口有时会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403。本仓库的策略是：
+GMGN 的 HTTP 接口会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403。本仓库的策略是：
 
-1. 先用 reqwest 请求 `trenches_rank`；
-2. 如果返回 401/403 或 Cloudflare 挑战页，自动改用本机 `curl` 重试（Docker 运行时镜像已安装 `curl`）；
-3. WebSocket 使用 rustls/tungstenite 直连，配合浏览器风格的 `Origin` / `User-Agent` 等头。
-
-如果 `curl` 也不可用，需要安装 curl 或使用可访问的网络/HTTP 代理。
+1. 使用 `wreq`（BoringSSL `Emulation::Chrome131`）原生模拟 Chrome 浏览器 TLS/HTTP2 指纹直接请求 `trenches_rank`，不再调用外部 `curl` 子进程；
+2. WebSocket 使用 rustls/tungstenite 直连，配合浏览器风格的 `Origin` / `User-Agent` 等头；
+3. 两者统一支持通过 `--proxy` 或 `SPEEDTRENCH_PROXY` 走 HTTP 代理。
 
 ## 8. 已知限制
 
