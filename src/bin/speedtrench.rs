@@ -16,10 +16,9 @@ use speedtrench::{
         resolve_geyser_endpoints, run_geyser_stream,
     },
     gmgn::{
-        GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LAUNCHPAD_PLATFORMS, GMGN_DEFAULT_LIMIT,
-        GMGN_DEFAULT_QUOTE_ADDRESS_TYPES, GmgnApiMode, GmgnConfig, GmgnEvent, GmgnIdentity,
-        GmgnTrenchesQuery, GmgnWsMessage, normalize_default_i64s, normalize_default_strings,
-        run_gmgn_ws_stream,
+        GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LIMIT, GmgnApiMode, GmgnConfig, GmgnEvent,
+        GmgnIdentity, GmgnTrenchesQuery, GmgnWsMessage, normalize_default_i64s,
+        normalize_default_strings, run_gmgn_ws_stream,
     },
     non_empty_or,
     okx::{OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
@@ -106,25 +105,23 @@ struct Cli {
     #[arg(long, value_enum, env = "GMGN_MODE", default_value = "none")]
     gmgn_mode: GmgnMode,
 
-    /// Chain for the GMGN trenches feed (default: sol)
+    /// Chain for the GMGN trenches feed: sol, bsc, robinhood (default: sol)
     #[arg(long, env = "GMGN_CHAIN", default_value = "sol")]
     gmgn_chain: String,
 
-    /// GMGN launchpad platform filter; repeat or comma-separate
+    /// GMGN launchpad platform filter; repeat or comma-separate. Defaults depend on --gmgn-chain.
     #[arg(
         long = "gmgn-launchpad-platform",
         value_delimiter = ',',
-        env = "GMGN_LAUNCHPAD_PLATFORMS",
-        default_value = "Pump.fun"
+        env = "GMGN_LAUNCHPAD_PLATFORMS"
     )]
     gmgn_launchpad_platforms: Vec<String>,
 
-    /// GMGN quote_address_type filter values (comma-separated)
+    /// GMGN quote_address_type filter values (comma-separated). Defaults depend on --gmgn-chain.
     #[arg(
         long = "gmgn-quote-address-type",
         value_delimiter = ',',
-        env = "GMGN_QUOTE_ADDRESS_TYPES",
-        default_value = "4,5,3,1,13,26,0"
+        env = "GMGN_QUOTE_ADDRESS_TYPES"
     )]
     gmgn_quote_address_types: Vec<i64>,
 
@@ -306,17 +303,19 @@ fn build_gmgn_config(cli: &Cli) -> Result<Option<GmgnConfig>> {
     if cli.gmgn_mode == GmgnMode::None {
         return Ok(None);
     }
-    let chain = non_empty_or(&cli.gmgn_chain, "sol").to_owned();
+    let chain = non_empty_or(&cli.gmgn_chain, "sol")
+        .trim()
+        .to_ascii_lowercase();
     let query = GmgnTrenchesQuery {
         chain: chain.clone(),
         limit: cli.gmgn_limit,
         launchpad_platforms: normalize_default_strings(
             &cli.gmgn_launchpad_platforms,
-            GMGN_DEFAULT_LAUNCHPAD_PLATFORMS,
+            GmgnTrenchesQuery::chain_default_platforms(&chain),
         ),
         quote_address_types: normalize_default_i64s(
             &cli.gmgn_quote_address_types,
-            GMGN_DEFAULT_QUOTE_ADDRESS_TYPES,
+            GmgnTrenchesQuery::chain_default_quote_address_types(&chain),
         ),
         filters: cli
             .gmgn_filters
@@ -326,6 +325,14 @@ fn build_gmgn_config(cli: &Cli) -> Result<Option<GmgnConfig>> {
             .map(str::to_owned)
             .collect(),
     };
+    if !GmgnTrenchesQuery::has_chain_preset(&chain)
+        && (query.launchpad_platforms.is_empty() || query.quote_address_types.is_empty())
+    {
+        warn!(
+            chain = %chain,
+            "no built-in GMGN filter preset for this chain; pass --gmgn-launchpad-platform and --gmgn-quote-address-type"
+        );
+    }
     Ok(Some(GmgnConfig {
         source_name: format!("gmgn:{chain}"),
         ws_url: cli.effective_gmgn_ws_url(),

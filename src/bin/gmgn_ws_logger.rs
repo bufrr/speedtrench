@@ -9,9 +9,9 @@ use tracing_subscriber::EnvFilter;
 use speedtrench::{
     JsonlWriter,
     gmgn::{
-        GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LAUNCHPAD_PLATFORMS, GMGN_DEFAULT_LIMIT,
-        GMGN_DEFAULT_QUOTE_ADDRESS_TYPES, GmgnApiMode, GmgnConfig, GmgnIdentity, GmgnTrenchesQuery,
-        GmgnWsMessage, normalize_default_i64s, normalize_default_strings, run_gmgn_ws_stream,
+        GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LIMIT, GmgnApiMode, GmgnConfig, GmgnIdentity,
+        GmgnTrenchesQuery, GmgnWsMessage, normalize_default_i64s, normalize_default_strings,
+        run_gmgn_ws_stream,
     },
     non_empty_or, optional_non_empty_str, wait_for_shutdown_signal,
 };
@@ -24,25 +24,23 @@ const LOG_PATH: &str = "logs/gmgn_ws.jsonl";
     about = "Subscribe to GMGN's trenches WebSocket (trs_ws / trenches_delta) and log newly listed tokens as JSONL"
 )]
 struct Cli {
-    /// Chain to monitor (default: sol)
+    /// Chain to monitor: sol, bsc, robinhood (other chains need explicit filters)
     #[arg(long, env = "GMGN_CHAIN", default_value = "sol")]
     chain: String,
 
-    /// Launchpad platform filter; repeat or comma-separate. Solana Pump.fun default.
+    /// Launchpad platform filter; repeat or comma-separate. Defaults depend on --chain.
     #[arg(
         long = "launchpad-platform",
         value_delimiter = ',',
-        env = "GMGN_LAUNCHPAD_PLATFORMS",
-        default_value = "Pump.fun"
+        env = "GMGN_LAUNCHPAD_PLATFORMS"
     )]
     launchpad_platforms: Vec<String>,
 
-    /// GMGN quote_address_type filter values (comma-separated)
+    /// GMGN quote_address_type filter values (comma-separated). Defaults depend on --chain.
     #[arg(
         long = "quote-address-type",
         value_delimiter = ',',
-        env = "GMGN_QUOTE_ADDRESS_TYPES",
-        default_value = "4,5,3,1,13,26,0"
+        env = "GMGN_QUOTE_ADDRESS_TYPES"
     )]
     quote_address_types: Vec<i64>,
 
@@ -85,7 +83,7 @@ struct Cli {
 
 impl Cli {
     fn effective_chain(&self) -> String {
-        non_empty_or(&self.chain, "sol").to_owned()
+        non_empty_or(&self.chain, "sol").trim().to_ascii_lowercase()
     }
 
     fn effective_log_path(&self) -> PathBuf {
@@ -114,11 +112,11 @@ fn build_config(cli: &Cli) -> GmgnConfig {
         limit: cli.limit,
         launchpad_platforms: normalize_default_strings(
             &cli.launchpad_platforms,
-            GMGN_DEFAULT_LAUNCHPAD_PLATFORMS,
+            GmgnTrenchesQuery::chain_default_platforms(&chain),
         ),
         quote_address_types: normalize_default_i64s(
             &cli.quote_address_types,
-            GMGN_DEFAULT_QUOTE_ADDRESS_TYPES,
+            GmgnTrenchesQuery::chain_default_quote_address_types(&chain),
         ),
         filters: cli
             .filters
@@ -128,6 +126,14 @@ fn build_config(cli: &Cli) -> GmgnConfig {
             .map(str::to_owned)
             .collect(),
     };
+    if !GmgnTrenchesQuery::has_chain_preset(&chain)
+        && (query.launchpad_platforms.is_empty() || query.quote_address_types.is_empty())
+    {
+        warn!(
+            chain = %chain,
+            "no built-in GMGN filter preset for this chain; pass --launchpad-platform and --quote-address-type"
+        );
+    }
     GmgnConfig {
         source_name: format!("gmgn:{chain}"),
         ws_url: cli.effective_ws_url(),
@@ -253,14 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_empty_filters_to_defaults() {
-        let default_platforms = normalize_default_strings(&[], GMGN_DEFAULT_LAUNCHPAD_PLATFORMS);
+    fn normalizes_empty_filters_to_chain_defaults() {
+        let sol_platforms = GmgnTrenchesQuery::chain_default_platforms("sol");
+        let sol_quote_types = GmgnTrenchesQuery::chain_default_quote_address_types("sol");
+        let default_platforms = normalize_default_strings(&[], sol_platforms);
         assert_eq!(default_platforms, vec!["Pump.fun".to_owned()]);
-        let default_quote_types = normalize_default_i64s(&[], GMGN_DEFAULT_QUOTE_ADDRESS_TYPES);
-        assert_eq!(
-            default_quote_types,
-            GMGN_DEFAULT_QUOTE_ADDRESS_TYPES.to_vec()
-        );
+        let default_quote_types = normalize_default_i64s(&[], sol_quote_types);
+        assert_eq!(default_quote_types, sol_quote_types.to_vec());
         assert_eq!(
             normalize_default_strings(&["Pump.fun".to_owned(), "".to_owned()], &["Pump.fun"]),
             vec!["Pump.fun".to_owned()]
