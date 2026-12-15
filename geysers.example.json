@@ -13,6 +13,13 @@
     "enabled": false
   },
   {
+    "name": "helius_tyo",
+    "endpoint": "https://laserstream-mainnet-tyo.helius-rpc.com:443",
+    "x_token_env": "GEYSER_X_TOKEN_HELIUS_TYO",
+    "commitment": "processed",
+    "enabled": false
+  },
+  {
     "name": "provider_b",
     "endpoint": "https://your-geyser-b.example.com:443",
     "x_token_env": "GEYSER_X_TOKEN_PROVIDER_B",
