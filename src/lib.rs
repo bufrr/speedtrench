@@ -1,6 +1,13 @@
+pub mod evm_logs;
+pub mod evm_pending;
+pub mod evm_token;
+pub mod fourmeme;
+pub mod fourmeme_pending;
 pub mod geyser;
 pub mod gmgn;
+pub mod log_decoders;
 pub mod okx;
+pub mod pending_decoders;
 pub mod proxy;
 pub mod pump;
 pub mod report;
