@@ -1,14 +1,18 @@
 services:
   # ----------------------------------------------------------------------------
-  # Unified single-clock benchmark: multi-Geyser / Solana RPC WS vs OKX/GMGN WS
+  # Solana single-clock benchmark: Yellowstone gRPC / RPC WS vs OKX / GMGN WS
   #
-  # Zero-edit quickstart:
+  # Zero-edit quickstart (Solana):
   #   cp geysers.example.json geysers.json
   #   cp .env.example .env
   #   docker compose up -d
   #
-  # Outputs JSON summary to ./logs/summary.json (plus raw JSONL feeds under
-  # ./logs/). Set DURATION=0 in .env to run continuously until `docker compose stop`.
+  # BSC 3-way quickstart (PublicNode BSC WS vs OKX vs GMGN):
+  #   docker compose --profile bsc run --rm speedtrench_bsc
+  #
+  # Outputs JSON summary to ./logs/summary.json (or ./logs/bsc_summary.json for
+  # BSC) plus raw JSONL feeds under ./logs/. Set DURATION=0 in .env to run
+  # continuously until `docker compose stop`.
   # ----------------------------------------------------------------------------
   speedtrench:
     build: .
@@ -27,6 +31,7 @@ services:
       - ./logs:/app/logs
       - ./geysers.json:/app/geysers.json:ro
     command:
+      - sol
       - --okx-mode
       - ${OKX_MODE:-public}
       - --gmgn-mode
@@ -37,6 +42,49 @@ services:
       - ${GRACE:-8}
       - --summary-out
       - /app/logs/summary.json
+
+  # ----------------------------------------------------------------------------
+  # Dedicated BSC 3-way benchmark (BSC RPC WS vs OKX vs GMGN)
+  # Start with: docker compose --profile bsc up -d
+  #         or: docker compose --profile bsc run --rm speedtrench_bsc
+  # ----------------------------------------------------------------------------
+  speedtrench_bsc:
+    build: .
+    image: speedtrench:latest
+    profiles: ["bsc"]
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - BSC_RPC_CONFIG=${BSC_RPC_CONFIG:-}
+      - BSC_RPC_ENDPOINTS=${BSC_RPC_ENDPOINTS:-}
+      - BSC_RPC_ENDPOINT=${BSC_RPC_ENDPOINT:-wss://bsc-rpc.publicnode.com}
+      - BSC_LOG_PATH=/app/logs/bsc_rpc.jsonl
+      - OKX_LOG_PATH=/app/logs/okx_bsc_ws.jsonl
+      - GMGN_LOG_PATH=/app/logs/gmgn_bsc_ws.jsonl
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    volumes:
+      - ./logs:/app/logs
+      # Uncomment when using a custom multi-node BSC config file (BSC_RPC_CONFIG=bsc_rpcs.json):
+      # - ./bsc_rpcs.json:/app/bsc_rpcs.json:ro
+    command:
+      - bsc
+      - --okx-mode
+      - ${OKX_MODE:-public}
+      - --gmgn-mode
+      - ${BSC_GMGN_MODE:-trenches}
+      - --duration
+      - ${DURATION:-60}
+      - --grace
+      - ${GRACE:-8}
+      - --rpc-log-path
+      - /app/logs/bsc_rpc.jsonl
+      - --okx-log-path
+      - /app/logs/okx_bsc_ws.jsonl
+      - --gmgn-log-path
+      - /app/logs/gmgn_bsc_ws.jsonl
+      - --summary-out
+      - /app/logs/bsc_summary.json
 
   # ----------------------------------------------------------------------------
   # Continuous Pump.fun detector (start with: docker compose --profile tools up -d)
@@ -77,6 +125,7 @@ services:
       - .env
     environment:
       - RUST_LOG=${RUST_LOG:-info}
+      - SPEEDTRENCH_CHAIN=${SPEEDTRENCH_CHAIN:-sol}
       - OKX_WS_URL=${OKX_WS_URL:-}
       - OKX_SUBSCRIBE_FILE=${OKX_SUBSCRIBE_FILE:-}
       - OKX_LOG_PATH=/app/logs/okx_ws.jsonl
@@ -84,6 +133,8 @@ services:
     volumes:
       - ./logs:/app/logs
     command:
+      - --chain
+      - ${SPEEDTRENCH_CHAIN:-sol}
       - --log-path
       - /app/logs/okx_ws.jsonl
     restart: unless-stopped

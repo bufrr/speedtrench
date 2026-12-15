@@ -841,6 +841,11 @@ fn parse_token_record(value: &Value, expected_chain: &str) -> Option<GmgnToken> 
     if !is_valid_address(&chain, &mint) {
         return None;
     }
+    let mint = if chain != "sol" && looks_like_evm_address(&mint) {
+        mint.to_ascii_lowercase()
+    } else {
+        mint
+    };
     let created_timestamp = token_i64(value, &["ct", "created_timestamp", "createdTimestamp"])
         .map(normalize_seconds_timestamp);
 
@@ -2035,5 +2040,18 @@ mod tests {
         let unknown = GmgnTrenchesQuery::for_chain("unknown-chain");
         assert!(unknown.launchpad_platforms.is_empty());
         assert!(unknown.quote_address_types.is_empty());
+
+        let bsc_frame = json!({
+            "data": {
+                "t": [{
+                    "c": "bsc",
+                    "a": "0x06C7aaB740eab3F24acbc1137977ce3ac21b7777",
+                    "f": { "nm": "TestBSC", "s": "TBSC", "lpp": "flap" }
+                }]
+            }
+        });
+        let parsed = extract_ws_token_records(&bsc_frame, "bsc");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].mint, "0x06c7aab740eab3f24acbc1137977ce3ac21b7777");
     }
 }

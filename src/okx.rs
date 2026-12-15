@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -19,13 +19,27 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::{
-    init_crypto_provider, now_utc, proxy::connect_via_http_proxy, stats::SourceTelemetryEvent,
+    chain::Chain, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+    stats::SourceTelemetryEvent,
 };
 
 pub const OKX_PRIVATE_WS_URL: &str = "wss://wsdexpri.okx.com/ws/v5/iprivate";
 pub const OKX_PUBLIC_WS_URL: &str = "wss://wsdexpri.okx.com/ws/v5/ipublic";
 pub const DEFAULT_PING_INTERVAL_SECS: u64 = 25;
 pub const SOLANA_CHAIN_ID: &str = "501";
+pub const BSC_CHAIN_ID: &str = "56";
+
+/// Build the OKX `ipublic` subscription payload (`dex-market-memepump-new-token`) for `chain`.
+pub fn build_public_subscribe_json(chain: Chain) -> String {
+    json!({
+        "op": "subscribe",
+        "args": [{
+            "channel": "dex-market-memepump-new-token",
+            "chainIndex": chain.okx_chain_id(),
+        }]
+    })
+    .to_string()
+}
 
 /// Exact JSONL output record for `okx_ws_logger` and `speedtrench` (`logs/okx_ws.jsonl`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,11 +68,16 @@ pub struct OkxWsMessage {
 }
 
 /// Extract Solana (`chainId` / `chainIndex` = `501`) new-token mints from an OKX WS JSON payload.
+pub fn extract_solana_mints(raw_text: &str) -> Vec<OkxMintHit> {
+    extract_mints_for_chain(raw_text, Chain::Sol)
+}
+
+/// Extract new-token hits for `chain` (Solana `501` or BSC `56`) from an OKX WS JSON payload.
 ///
 /// Supports both:
 /// - `dex-market-memepump-new-token` (`data[].ca` + `data[].createTime`)
 /// - `dex-market-meme-token-private` (`tokenContractAddress` / `ca` / `tokenAddress`, flat or nested)
-pub fn extract_solana_mints(raw_text: &str) -> Vec<OkxMintHit> {
+pub fn extract_mints_for_chain(raw_text: &str, chain: Chain) -> Vec<OkxMintHit> {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("pong") {
         return Vec::new();
@@ -86,6 +105,7 @@ pub fn extract_solana_mints(raw_text: &str) -> Vec<OkxMintHit> {
     let mut seen = HashSet::new();
     collect_mints_from_value(
         data,
+        chain,
         channel.as_deref(),
         arg_chain.as_deref(),
         &mut seen,
@@ -96,6 +116,7 @@ pub fn extract_solana_mints(raw_text: &str) -> Vec<OkxMintHit> {
 
 fn collect_mints_from_value(
     val: &Value,
+    target_chain: Chain,
     channel: Option<&str>,
     inherited_chain: Option<&str>,
     seen: &mut HashSet<String>,
@@ -104,20 +125,21 @@ fn collect_mints_from_value(
     match val {
         Value::Array(items) => {
             for item in items {
-                collect_mints_from_value(item, channel, inherited_chain, seen, out);
+                collect_mints_from_value(item, target_chain, channel, inherited_chain, seen, out);
             }
         }
         Value::Object(map) => {
             let local_chain = extract_chain_id(map);
             let effective_chain = local_chain.as_deref().or(inherited_chain);
 
-            if let Some(mint) = extract_mint_address(map)
-                && is_solana_chain_allowed(effective_chain)
-                && is_valid_solana_pubkey(&mint)
+            if let Some(raw_addr) = extract_mint_address(map)
+                && is_chain_allowed(effective_chain, target_chain)
+                && let Some(mint) = target_chain.normalize_token_address(&raw_addr)
                 && seen.insert(mint.clone())
             {
                 let create_time_ms = extract_timestamp_ms(map);
-                let symbol = extract_non_empty_str(map, &["symbol", "tokenSymbol", "ticker"]);
+                let symbol =
+                    extract_non_empty_str(map, &["symbol", "smbl", "tokenSymbol", "ticker"]);
                 let name = extract_non_empty_str(map, &["name", "tokenName"]);
                 out.push(OkxMintHit {
                     channel: channel.map(str::to_owned),
@@ -140,7 +162,14 @@ fn collect_mints_from_value(
                 "rows",
             ] {
                 if let Some(nested) = map.get(nested_key) {
-                    collect_mints_from_value(nested, channel, effective_chain, seen, out);
+                    collect_mints_from_value(
+                        nested,
+                        target_chain,
+                        channel,
+                        effective_chain,
+                        seen,
+                        out,
+                    );
                 }
             }
         }
@@ -149,7 +178,7 @@ fn collect_mints_from_value(
 }
 
 fn extract_chain_id(map: &serde_json::Map<String, Value>) -> Option<String> {
-    for key in ["chainIndex", "chainId"] {
+    for key in ["chainIndex", "chainId", "chain"] {
         if let Some(v) = map.get(key) {
             if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 return Some(s.to_owned());
@@ -165,9 +194,9 @@ fn extract_chain_id(map: &serde_json::Map<String, Value>) -> Option<String> {
     None
 }
 
-fn is_solana_chain_allowed(chain: Option<&str>) -> bool {
+fn is_chain_allowed(chain: Option<&str>, target: Chain) -> bool {
     match chain {
-        Some(c) => c == SOLANA_CHAIN_ID,
+        Some(c) => c == target.okx_chain_id(),
         None => true,
     }
 }
@@ -215,16 +244,6 @@ fn extract_timestamp_ms(map: &serde_json::Map<String, Value>) -> Option<i64> {
         }
     }
     None
-}
-
-fn is_valid_solana_pubkey(candidate: &str) -> bool {
-    if !(32..=44).contains(&candidate.len()) {
-        return false;
-    }
-    bs58::decode(candidate)
-        .into_vec()
-        .map(|bytes| bytes.len() == 32)
-        .unwrap_or(false)
 }
 
 /// Connect to an OKX WebSocket endpoint directly or via an HTTP CONNECT proxy.
@@ -283,6 +302,7 @@ pub async fn connect_okx_ws(
 /// Run an OKX WebSocket feed with 25s `"ping"` / `"pong"` heartbeat, RTT telemetry, and auto-reconnect.
 pub async fn run_okx_ws_stream(
     source_name: String,
+    chain: Chain,
     ws_url: String,
     subscribe_json: String,
     proxy_url: Option<String>,
@@ -404,7 +424,7 @@ pub async fn run_okx_ws_stream(
                             let observed_instant = Instant::now();
                             let (wall_utc_ms, received_at) = now_utc();
                             emit_raw_event(&telemetry_tx, &source_name);
-                            let mint_hits = extract_solana_mints(raw);
+                            let mint_hits = extract_mints_for_chain(raw, chain);
                             if tx.send(OkxWsMessage {
                                 source_name: source_name.clone(),
                                 observed_instant,
@@ -616,5 +636,29 @@ mod tests {
             serde_json::to_string(&entry).unwrap(),
             r#"{"received_at":"2026-12-14T06:32:33.123Z","content":"{\"event\":\"subscribe\"}"}"#
         );
+    }
+
+    #[test]
+    fn extracts_bsc_tokens_normalizes_evm_case_and_filters_solana() {
+        let sol_mint = sample_mint(77);
+        let msg = format!(
+            r#"{{
+                "arg": {{ "channel": "dex-market-memepump-new-token", "chainIndex": "56" }},
+                "data": [
+                    {{ "ca": "0x06C7aaB740eab3f24acbc1137977ce3ac21b7777", "chain": "56", "createTime": "1797323497000", "name": "吉羊羊", "smbl": "JYY" }},
+                    {{ "ca": "{sol_mint}", "chain": "501", "createTime": "1797323498000", "smbl": "SOLONLY" }}
+                ]
+            }}"#
+        );
+
+        let hits = extract_mints_for_chain(&msg, Chain::Bsc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].mint, "0x06c7aab740eab3f24acbc1137977ce3ac21b7777");
+        assert_eq!(hits[0].create_time_ms, Some(1_797_323_497_000));
+        assert_eq!(hits[0].symbol.as_deref(), Some("JYY"));
+        assert_eq!(hits[0].name.as_deref(), Some("吉羊羊"));
+
+        let sub: Value = serde_json::from_str(&build_public_subscribe_json(Chain::Bsc)).unwrap();
+        assert_eq!(sub["args"][0]["chainIndex"], "56");
     }
 }

@@ -1,7 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -11,6 +11,11 @@ use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
     JsonlWriter,
+    bsc::{
+        BSC_RPC_WS_TRANSPORT, DEFAULT_BSC_RPC_WS_ENDPOINT, ObservedBscEvent,
+        resolve_bsc_rpc_endpoints, run_bsc_rpc_ws_stream,
+    },
+    chain::Chain,
     geyser::{
         CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent, parse_commitment_or_default,
         resolve_geyser_endpoints, run_geyser_stream,
@@ -21,7 +26,10 @@ use speedtrench::{
         normalize_default_strings, run_gmgn_ws_stream,
     },
     non_empty_or,
-    okx::{OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
+    okx::{
+        OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage,
+        build_public_subscribe_json, run_okx_ws_stream,
+    },
     optional_non_empty_path, optional_non_empty_str,
     proxy::mask_proxy_for_display,
     report::write_html_report,
@@ -33,8 +41,8 @@ use speedtrench::{
 };
 
 const OKX_PRIVATE_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe.json");
-const OKX_PUBLIC_SUBSCRIBE_JSON: &str = include_str!("../../okx_subscribe_public.json");
 const DEFAULT_GEYSER_LOG_PATH: &str = "logs/pump_geyser.jsonl";
+const DEFAULT_BSC_LOG_PATH: &str = "logs/bsc_rpc.jsonl";
 const DEFAULT_OKX_LOG_PATH: &str = "logs/okx_ws.jsonl";
 const DEFAULT_GMGN_LOG_PATH: &str = "logs/gmgn_ws.jsonl";
 
@@ -55,18 +63,32 @@ enum GmgnMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "speedtrench",
-    about = "Unified single-clock benchmark comparing 1..N Yellowstone Geyser (https://) / Solana RPC WS (wss://) endpoints and OKX/GMGN WebSocket new-token feeds"
+    about = "Unified single-clock new-token latency benchmark separated by chain (`sol` / `bsc`)"
 )]
 struct Cli {
-    /// Repeatable endpoint spec: `name=https://host:443[|token]` or `name=wss://host[|token]`
+    #[command(subcommand)]
+    command: ChainCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum ChainCommand {
+    /// Benchmark Solana Pump.fun feeds (Yellowstone gRPC / Solana RPC WS vs OKX / GMGN WS)
+    Sol(SolArgs),
+    /// Benchmark BSC new-token feeds (BSC RPC WS Four.meme & Flap vs OKX / GMGN WS)
+    Bsc(BscArgs),
+}
+
+#[derive(Debug, Args)]
+struct SolArgs {
+    /// Repeatable Solana endpoint spec: `name=https://host:443[|token]` or `name=wss://host[|token]`
     #[arg(long = "geyser", value_name = "NAME=URL[|TOKEN]")]
     geysers: Vec<String>,
 
-    /// Path to multi-endpoint JSON config file (array of endpoint objects)
+    /// Path to multi-endpoint Solana JSON config file (array of endpoint objects)
     #[arg(long, env = "GEYSER_CONFIG")]
     config: Option<String>,
 
-    /// Single-endpoint fallback URL (supports https:// Yellowstone gRPC or wss:// Solana RPC logsSubscribe)
+    /// Single-endpoint Solana fallback URL (supports https:// Yellowstone gRPC or wss:// Solana RPC logsSubscribe)
     #[arg(
         short,
         long,
@@ -75,11 +97,11 @@ struct Cli {
     )]
     endpoint: String,
 
-    /// Single-endpoint fallback x-token header (optional)
+    /// Single-endpoint Solana fallback x-token header (optional)
     #[arg(short = 't', long, env = "GEYSER_X_TOKEN")]
     x_token: Option<String>,
 
-    /// Subscription commitment level (default: processed)
+    /// Solana subscription commitment level (default: processed)
     #[arg(
         short,
         long,
@@ -89,6 +111,43 @@ struct Cli {
     )]
     commitment: CommitmentArg,
 
+    /// Path to append Solana Geyser/RPC-WS JSONL events (exact pump_geyser_parser format)
+    #[arg(long, default_value = DEFAULT_GEYSER_LOG_PATH)]
+    geyser_log_path: String,
+
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Debug, Args)]
+struct BscArgs {
+    /// Repeatable BSC RPC WebSocket spec: `name=wss://host[|token]`
+    #[arg(long = "rpc", value_name = "NAME=WSS_URL[|TOKEN]")]
+    rpcs: Vec<String>,
+
+    /// Path to multi-endpoint BSC RPC JSON config file (array of endpoint objects)
+    #[arg(long, env = "BSC_RPC_CONFIG")]
+    config: Option<String>,
+
+    /// Single-endpoint BSC RPC WebSocket fallback URL
+    #[arg(
+        short,
+        long,
+        env = "BSC_RPC_ENDPOINT",
+        default_value = DEFAULT_BSC_RPC_WS_ENDPOINT
+    )]
+    endpoint: String,
+
+    /// Path to append BSC RPC WS JSONL events
+    #[arg(long, env = "BSC_LOG_PATH", default_value = DEFAULT_BSC_LOG_PATH)]
+    rpc_log_path: String,
+
+    #[command(flatten)]
+    common: CommonArgs,
+}
+
+#[derive(Debug, Args)]
+struct CommonArgs {
     /// OKX WebSocket channel mode
     #[arg(long, value_enum, default_value_t = OkxMode::Public)]
     okx_mode: OkxMode,
@@ -105,11 +164,7 @@ struct Cli {
     #[arg(long, value_enum, env = "GMGN_MODE", default_value = "none")]
     gmgn_mode: GmgnMode,
 
-    /// Chain for the GMGN trenches feed: sol, bsc, robinhood (default: sol)
-    #[arg(long, env = "GMGN_CHAIN", default_value = "sol")]
-    gmgn_chain: String,
-
-    /// GMGN launchpad platform filter; repeat or comma-separate. Defaults depend on --gmgn-chain.
+    /// GMGN launchpad platform filter; repeat or comma-separate (defaults to chain preset)
     #[arg(
         long = "gmgn-launchpad-platform",
         value_delimiter = ',',
@@ -117,7 +172,7 @@ struct Cli {
     )]
     gmgn_launchpad_platforms: Vec<String>,
 
-    /// GMGN quote_address_type filter values (comma-separated). Defaults depend on --gmgn-chain.
+    /// GMGN quote_address_type filter values; comma-separated (defaults to chain preset)
     #[arg(
         long = "gmgn-quote-address-type",
         value_delimiter = ',',
@@ -149,7 +204,7 @@ struct Cli {
     #[arg(long, env = "GMGN_LOG_PATH", default_value = DEFAULT_GMGN_LOG_PATH)]
     gmgn_log_path: String,
 
-    /// Optional HTTP CONNECT proxy URL applied to both Geyser/RPC-WS and OKX WebSocket
+    /// Optional HTTP CONNECT proxy URL applied to all feeds
     #[arg(long, env = "SPEEDTRENCH_PROXY")]
     proxy: Option<String>,
 
@@ -157,16 +212,12 @@ struct Cli {
     #[arg(long, default_value_t = 60)]
     duration: u64,
 
-    /// Post-duration grace drain in seconds to capture late arrivals for already-seen mints
+    /// Post-duration grace drain in seconds to capture late arrivals for already-seen tokens
     #[arg(long, default_value_t = 8)]
     grace: u64,
 
-    /// Path to append Geyser JSONL events (exact pump_geyser_parser format)
-    #[arg(long, default_value = DEFAULT_GEYSER_LOG_PATH)]
-    geyser_log_path: String,
-
     /// Path to append OKX WS JSONL frames (exact okx_ws_logger format)
-    #[arg(long, default_value = DEFAULT_OKX_LOG_PATH)]
+    #[arg(long, env = "OKX_LOG_PATH", default_value = DEFAULT_OKX_LOG_PATH)]
     okx_log_path: String,
 
     /// Optional path to export JSON summary
@@ -177,12 +228,12 @@ struct Cli {
     #[arg(long)]
     html_out: Option<PathBuf>,
 
-    /// Disable writing raw logs/pump_geyser.jsonl and logs/okx_ws.jsonl files
+    /// Disable writing raw JSONL feed log files
     #[arg(long, default_value_t = false)]
     no_log_files: bool,
 }
 
-impl Cli {
+impl SolArgs {
     fn effective_endpoint(&self) -> &str {
         non_empty_or(&self.endpoint, DEFAULT_GEYSER_ENDPOINT)
     }
@@ -195,6 +246,26 @@ impl Cli {
         optional_non_empty_path(self.config.as_deref())
     }
 
+    fn effective_geyser_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.geyser_log_path, DEFAULT_GEYSER_LOG_PATH))
+    }
+}
+
+impl BscArgs {
+    fn effective_endpoint(&self) -> &str {
+        non_empty_or(&self.endpoint, DEFAULT_BSC_RPC_WS_ENDPOINT)
+    }
+
+    fn effective_config(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.config.as_deref())
+    }
+
+    fn effective_rpc_log_path(&self) -> PathBuf {
+        PathBuf::from(non_empty_or(&self.rpc_log_path, DEFAULT_BSC_LOG_PATH))
+    }
+}
+
+impl CommonArgs {
     fn effective_proxy(&self) -> Option<String> {
         optional_non_empty_str(self.proxy.as_deref()).map(str::to_owned)
     }
@@ -221,10 +292,6 @@ impl Cli {
         PathBuf::from(non_empty_or(&self.gmgn_log_path, DEFAULT_GMGN_LOG_PATH))
     }
 
-    fn effective_geyser_log_path(&self) -> PathBuf {
-        PathBuf::from(non_empty_or(&self.geyser_log_path, DEFAULT_GEYSER_LOG_PATH))
-    }
-
     fn effective_okx_log_path(&self) -> PathBuf {
         PathBuf::from(non_empty_or(&self.okx_log_path, DEFAULT_OKX_LOG_PATH))
     }
@@ -232,21 +299,23 @@ impl Cli {
 
 enum UnifiedEvent {
     Geyser(ObservedGeyserEvent),
+    Bsc(ObservedBscEvent),
     Okx(OkxWsMessage),
     Gmgn(GmgnWsMessage),
 }
 
 struct OkxFeedSpec {
     source_name: String,
+    chain: Chain,
     ws_url: String,
     subscribe_json: String,
 }
 
-fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
-    let okx_ws_url = cli.effective_okx_ws_url();
-    let okx_sub_file = cli.effective_okx_subscribe_file();
+fn build_okx_feeds(chain: Chain, common: &CommonArgs) -> Result<Vec<OkxFeedSpec>> {
+    let okx_ws_url = common.effective_okx_ws_url();
+    let okx_sub_file = common.effective_okx_subscribe_file();
 
-    if cli.okx_mode == OkxMode::Both && (okx_ws_url.is_some() || okx_sub_file.is_some()) {
+    if common.okx_mode == OkxMode::Both && (okx_ws_url.is_some() || okx_sub_file.is_some()) {
         bail!(
             "--okx-ws-url and --okx-subscribe-file cannot be used with --okx-mode both; choose --okx-mode public or private"
         );
@@ -260,26 +329,41 @@ fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
         None => None,
     };
 
-    let feeds = match cli.okx_mode {
+    if chain != Chain::Sol
+        && matches!(common.okx_mode, OkxMode::Private | OkxMode::Both)
+        && custom_sub.is_none()
+    {
+        bail!(
+            "built-in OKX private subscription targets Solana only; for `speedtrench {chain}`, use --okx-mode public or pass --okx-subscribe-file"
+        );
+    }
+
+    let default_public_sub = build_public_subscribe_json(chain);
+
+    let feeds = match common.okx_mode {
         OkxMode::None => Vec::new(),
         OkxMode::Public => vec![OkxFeedSpec {
             source_name: "okx:ipublic".to_owned(),
+            chain,
             ws_url: okx_ws_url.unwrap_or_else(|| OKX_PUBLIC_WS_URL.to_owned()),
-            subscribe_json: custom_sub.unwrap_or_else(|| OKX_PUBLIC_SUBSCRIBE_JSON.to_owned()),
+            subscribe_json: custom_sub.unwrap_or(default_public_sub),
         }],
         OkxMode::Private => vec![OkxFeedSpec {
             source_name: "okx:iprivate".to_owned(),
+            chain,
             ws_url: okx_ws_url.unwrap_or_else(|| OKX_PRIVATE_WS_URL.to_owned()),
             subscribe_json: custom_sub.unwrap_or_else(|| OKX_PRIVATE_SUBSCRIBE_JSON.to_owned()),
         }],
         OkxMode::Both => vec![
             OkxFeedSpec {
                 source_name: "okx:ipublic".to_owned(),
+                chain,
                 ws_url: OKX_PUBLIC_WS_URL.to_owned(),
-                subscribe_json: OKX_PUBLIC_SUBSCRIBE_JSON.to_owned(),
+                subscribe_json: default_public_sub,
             },
             OkxFeedSpec {
                 source_name: "okx:iprivate".to_owned(),
+                chain,
                 ws_url: OKX_PRIVATE_WS_URL.to_owned(),
                 subscribe_json: OKX_PRIVATE_SUBSCRIBE_JSON.to_owned(),
             },
@@ -299,25 +383,23 @@ fn build_okx_feeds(cli: &Cli) -> Result<Vec<OkxFeedSpec>> {
     Ok(feeds)
 }
 
-fn build_gmgn_config(cli: &Cli) -> Result<Option<GmgnConfig>> {
-    if cli.gmgn_mode == GmgnMode::None {
+fn build_gmgn_config(chain: Chain, common: &CommonArgs) -> Result<Option<GmgnConfig>> {
+    if common.gmgn_mode == GmgnMode::None {
         return Ok(None);
     }
-    let chain = non_empty_or(&cli.gmgn_chain, "sol")
-        .trim()
-        .to_ascii_lowercase();
+    let gmgn_chain = chain.gmgn_chain().to_owned();
     let query = GmgnTrenchesQuery {
-        chain: chain.clone(),
-        limit: cli.gmgn_limit,
+        chain: gmgn_chain.clone(),
+        limit: common.gmgn_limit,
         launchpad_platforms: normalize_default_strings(
-            &cli.gmgn_launchpad_platforms,
-            GmgnTrenchesQuery::chain_default_platforms(&chain),
+            &common.gmgn_launchpad_platforms,
+            GmgnTrenchesQuery::chain_default_platforms(&gmgn_chain),
         ),
         quote_address_types: normalize_default_i64s(
-            &cli.gmgn_quote_address_types,
-            GmgnTrenchesQuery::chain_default_quote_address_types(&chain),
+            &common.gmgn_quote_address_types,
+            GmgnTrenchesQuery::chain_default_quote_address_types(&gmgn_chain),
         ),
-        filters: cli
+        filters: common
             .gmgn_filters
             .iter()
             .map(|s| s.trim())
@@ -325,22 +407,14 @@ fn build_gmgn_config(cli: &Cli) -> Result<Option<GmgnConfig>> {
             .map(str::to_owned)
             .collect(),
     };
-    if !GmgnTrenchesQuery::has_chain_preset(&chain)
-        && (query.launchpad_platforms.is_empty() || query.quote_address_types.is_empty())
-    {
-        warn!(
-            chain = %chain,
-            "no built-in GMGN filter preset for this chain; pass --gmgn-launchpad-platform and --gmgn-quote-address-type"
-        );
-    }
     Ok(Some(GmgnConfig {
-        source_name: format!("gmgn:{chain}"),
-        ws_url: cli.effective_gmgn_ws_url(),
-        http_base: cli.effective_gmgn_http_base(),
+        source_name: format!("gmgn:{gmgn_chain}"),
+        ws_url: common.effective_gmgn_ws_url(),
+        http_base: common.effective_gmgn_http_base(),
         identity: GmgnIdentity::from_env_or_random(),
         query,
-        api_mode: cli.gmgn_api,
-        proxy_url: cli.effective_proxy(),
+        api_mode: common.gmgn_api,
+        proxy_url: common.effective_proxy(),
     }))
 }
 
@@ -356,29 +430,59 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
-    let config_path = cli.effective_config();
-    let proxy = cli.effective_proxy();
-    let geyser_log_path = cli.effective_geyser_log_path();
-    let okx_log_path = cli.effective_okx_log_path();
-    let gmgn_log_path = cli.effective_gmgn_log_path();
+    let (chain, common, sol_endpoints, geyser_log_path, bsc_endpoints, bsc_log_path) =
+        match cli.command {
+            ChainCommand::Sol(args) => {
+                let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+                let config_path = args.effective_config();
+                let eps = resolve_geyser_endpoints(
+                    config_path.as_deref(),
+                    &args.geysers,
+                    env_endpoints.as_deref(),
+                    args.effective_endpoint(),
+                    args.effective_x_token(),
+                    args.commitment,
+                )?;
+                let geyser_log = args.effective_geyser_log_path();
+                (
+                    Chain::Sol,
+                    args.common,
+                    eps,
+                    Some(geyser_log),
+                    Vec::new(),
+                    None,
+                )
+            }
+            ChainCommand::Bsc(args) => {
+                let env_endpoints = std::env::var("BSC_RPC_ENDPOINTS").ok();
+                let config_path = args.effective_config();
+                let eps = resolve_bsc_rpc_endpoints(
+                    config_path.as_deref(),
+                    &args.rpcs,
+                    env_endpoints.as_deref(),
+                    args.effective_endpoint(),
+                )?;
+                let bsc_log = args.effective_rpc_log_path();
+                (Chain::Bsc, args.common, Vec::new(), None, eps, Some(bsc_log))
+            }
+        };
 
-    let endpoints = resolve_geyser_endpoints(
-        config_path.as_deref(),
-        &cli.geysers,
-        env_endpoints.as_deref(),
-        cli.effective_endpoint(),
-        cli.effective_x_token(),
-        cli.commitment,
-    )?;
-    let okx_feeds = build_okx_feeds(&cli)?;
-    let gmgn_config = build_gmgn_config(&cli)?;
+    let proxy = common.effective_proxy();
+    let okx_log_path = common.effective_okx_log_path();
+    let gmgn_log_path = common.effective_gmgn_log_path();
 
-    let multi_geyser = endpoints.len() >= 2;
-    let mut initial_sources: Vec<String> = endpoints
-        .iter()
-        .map(|ep| format!("geyser:{}", ep.name))
-        .collect();
+    let okx_feeds = build_okx_feeds(chain, &common)?;
+    let gmgn_config = build_gmgn_config(chain, &common)?;
+
+    let multi_geyser = sol_endpoints.len() >= 2;
+    let multi_bsc = bsc_endpoints.len() >= 2;
+    let mut initial_sources: Vec<String> = Vec::new();
+    for ep in &sol_endpoints {
+        initial_sources.push(format!("geyser:{}", ep.name));
+    }
+    for ep in &bsc_endpoints {
+        initial_sources.push(format!("bsc:{}", ep.name));
+    }
     for feed in &okx_feeds {
         initial_sources.push(feed.source_name.clone());
     }
@@ -386,17 +490,20 @@ async fn main() -> Result<()> {
         initial_sources.push(config.source_name.clone());
     }
 
-    let mut geyser_writer = if cli.no_log_files {
-        None
-    } else {
-        Some(JsonlWriter::open_append(&geyser_log_path)?)
+    let mut geyser_writer = match (common.no_log_files, geyser_log_path.as_deref()) {
+        (false, Some(path)) if !sol_endpoints.is_empty() => Some(JsonlWriter::open_append(path)?),
+        _ => None,
     };
-    let mut okx_writer = if cli.no_log_files || okx_feeds.is_empty() {
+    let mut bsc_writer = match (common.no_log_files, bsc_log_path.as_deref()) {
+        (false, Some(path)) if !bsc_endpoints.is_empty() => Some(JsonlWriter::open_append(path)?),
+        _ => None,
+    };
+    let mut okx_writer = if common.no_log_files || okx_feeds.is_empty() {
         None
     } else {
         Some(JsonlWriter::open_append(&okx_log_path)?)
     };
-    let mut gmgn_writer = if cli.no_log_files || gmgn_config.is_none() {
+    let mut gmgn_writer = if common.no_log_files || gmgn_config.is_none() {
         None
     } else {
         Some(JsonlWriter::open_append(&gmgn_log_path)?)
@@ -404,8 +511,11 @@ async fn main() -> Result<()> {
 
     let mut tracker = LatencyTracker::new(initial_sources.clone());
     tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
-    for ep in &endpoints {
+    for ep in &sol_endpoints {
         tracker.set_source_transport(&format!("geyser:{}", ep.name), ep.transport().as_str());
+    }
+    for ep in &bsc_endpoints {
+        tracker.set_source_transport(&format!("bsc:{}", ep.name), BSC_RPC_WS_TRANSPORT);
     }
     for feed in &okx_feeds {
         tracker.set_source_transport(&feed.source_name, "okx-ws");
@@ -419,16 +529,17 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     info!(
+        chain = %chain,
         sources = ?initial_sources,
-        duration_secs = cli.duration,
-        grace_secs = cli.grace,
+        duration_secs = common.duration,
+        grace_secs = common.grace,
         via_proxy = proxy.is_some(),
         "starting speedtrench single-clock benchmark"
     );
 
     let mut workers = JoinSet::new();
 
-    for ep in endpoints {
+    for ep in sol_endpoints {
         let label = format!("geyser:{}", ep.name);
         let proxy = proxy.clone();
         let rx = shutdown_rx.clone();
@@ -445,6 +556,27 @@ async fn main() -> Result<()> {
         workers.spawn(async move {
             let name = label.clone();
             let res = run_geyser_stream(ep, proxy, label, multi_geyser, g_tx, t_tx, rx).await;
+            (name, res)
+        });
+    }
+
+    for ep in bsc_endpoints {
+        let label = format!("bsc:{}", ep.name);
+        let proxy = proxy.clone();
+        let rx = shutdown_rx.clone();
+        let t_tx = Some(telemetry_tx.clone());
+        let (b_tx, mut b_rx) = mpsc::unbounded_channel::<ObservedBscEvent>();
+        let forward_tx = unified_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = b_rx.recv().await {
+                if forward_tx.send(UnifiedEvent::Bsc(ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        workers.spawn(async move {
+            let name = label.clone();
+            let res = run_bsc_rpc_ws_stream(ep, proxy, label, multi_bsc, b_tx, t_tx, rx).await;
             (name, res)
         });
     }
@@ -467,6 +599,7 @@ async fn main() -> Result<()> {
             let name = label.clone();
             let res = run_okx_ws_stream(
                 feed.source_name,
+                feed.chain,
                 feed.ws_url,
                 feed.subscribe_json,
                 proxy,
@@ -478,6 +611,7 @@ async fn main() -> Result<()> {
             (name, res)
         });
     }
+
     if let Some(config) = gmgn_config {
         let label = config.source_name.clone();
         let rx = shutdown_rx.clone();
@@ -502,8 +636,8 @@ async fn main() -> Result<()> {
 
     let mut allow_new_mints = true;
     let mut in_grace = false;
-    let mut phase_deadline: Option<tokio::time::Instant> = if cli.duration > 0 {
-        Some(tokio::time::Instant::now() + Duration::from_secs(cli.duration))
+    let mut phase_deadline: Option<tokio::time::Instant> = if common.duration > 0 {
+        Some(tokio::time::Instant::now() + Duration::from_secs(common.duration))
     } else {
         None
     };
@@ -527,15 +661,15 @@ async fn main() -> Result<()> {
                 break;
             }
             _ = timer_fut => {
-                if !in_grace && cli.grace > 0 {
+                if !in_grace && common.grace > 0 {
                     in_grace = true;
                     allow_new_mints = false;
                     info!(
-                        grace_secs = cli.grace,
+                        grace_secs = common.grace,
                         unique_mints = tracker.unique_mints(),
-                        "measurement window ended; draining late arrivals for already-seen mints"
+                        "measurement window ended; draining late arrivals for already-seen tokens"
                     );
-                    phase_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(cli.grace));
+                    phase_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(common.grace));
                 } else {
                     info!("benchmark window complete; finalizing report...");
                     let _ = shutdown_tx.send(true);
@@ -576,6 +710,7 @@ async fn main() -> Result<()> {
                     allow_new_mints,
                     &mut tracker,
                     geyser_writer.as_mut(),
+                    bsc_writer.as_mut(),
                     okx_writer.as_mut(),
                     gmgn_writer.as_mut(),
                 );
@@ -592,6 +727,7 @@ async fn main() -> Result<()> {
             allow_new_mints,
             &mut tracker,
             geyser_writer.as_mut(),
+            bsc_writer.as_mut(),
             okx_writer.as_mut(),
             gmgn_writer.as_mut(),
         );
@@ -605,12 +741,12 @@ async fn main() -> Result<()> {
     let summary = tracker.summarize();
     print!("{}", format_summary_markdown(&summary));
 
-    if let Some(path) = cli.summary_out.as_deref() {
+    if let Some(path) = common.summary_out.as_deref() {
         write_summary_json(&summary, path)?;
         info!(path = %path.display(), "wrote JSON summary");
     }
 
-    if let Some(path) = cli.html_out.as_deref() {
+    if let Some(path) = common.html_out.as_deref() {
         write_html_report(&summary, path)?;
         info!(path = %path.display(), "wrote HTML report");
     }
@@ -623,6 +759,7 @@ fn process_event(
     allow_new_mints: bool,
     tracker: &mut LatencyTracker,
     geyser_writer: Option<&mut JsonlWriter>,
+    bsc_writer: Option<&mut JsonlWriter>,
     okx_writer: Option<&mut JsonlWriter>,
     mut gmgn_writer: Option<&mut JsonlWriter>,
 ) {
@@ -672,6 +809,58 @@ fn process_event(
                         source = %obs.source_name,
                         mint = %obs.event.coin.mint,
                         symbol = %obs.event.coin.symbol,
+                        deltas = %deltas.join(", "),
+                        "matched arrival"
+                    );
+                }
+            }
+        }
+        UnifiedEvent::Bsc(obs) => {
+            if let Some(writer) = bsc_writer
+                && let Ok(line) = serde_json::to_string(&obs.event)
+                && let Err(err) = writer.write_line(&line)
+            {
+                warn!(error = %err, "failed to append BSC RPC JSONL log");
+            }
+
+            let meta = ObservationMeta {
+                slot: Some(obs.event.block_number),
+                signature: Some(obs.event.tx_hash.clone()),
+                instruction: Some(obs.event.token.launchpad.to_string()),
+                name: Some(obs.event.token.name.clone()),
+                symbol: Some(obs.event.token.symbol.clone()),
+                okx_create_time_ms: None,
+            };
+
+            if let Some(outcome) = tracker.record(
+                &obs.source_name,
+                &obs.event.token.address,
+                obs.observed_instant,
+                obs.wall_utc_ms,
+                obs.event.observed_at.clone(),
+                meta,
+                allow_new_mints,
+            ) {
+                if outcome.is_first_overall {
+                    info!(
+                        source = %obs.source_name,
+                        token = %obs.event.token.address,
+                        symbol = %obs.event.token.symbol,
+                        launchpad = %obs.event.token.launchpad,
+                        block = obs.event.block_number,
+                        "first seen"
+                    );
+                } else {
+                    let deltas: Vec<String> = outcome
+                        .deltas_vs_existing
+                        .iter()
+                        .map(|d| format!("{:+.1} ms vs {}", d.delta_ms, d.earlier_source))
+                        .collect();
+                    info!(
+                        source = %obs.source_name,
+                        token = %obs.event.token.address,
+                        symbol = %obs.event.token.symbol,
+                        launchpad = %obs.event.token.launchpad,
                         deltas = %deltas.join(", "),
                         "matched arrival"
                     );
@@ -796,9 +985,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_handles_empty_optional_and_defaulted_values_cleanly() {
+    fn sol_subcommand_handles_empty_optional_and_defaulted_values_cleanly() {
         let cli = Cli::try_parse_from([
             "speedtrench",
+            "sol",
             "--config",
             "",
             "--endpoint",
@@ -820,20 +1010,66 @@ mod tests {
         ])
         .expect("empty CLI/env strings should not fail clap parsing");
 
-        assert_eq!(cli.effective_config(), None);
-        assert_eq!(cli.effective_endpoint(), DEFAULT_GEYSER_ENDPOINT);
-        assert_eq!(cli.effective_x_token(), None);
-        assert_eq!(cli.commitment, CommitmentArg::Processed);
-        assert_eq!(cli.effective_okx_ws_url(), None);
-        assert_eq!(cli.effective_okx_subscribe_file(), None);
-        assert_eq!(cli.effective_proxy(), None);
+        let ChainCommand::Sol(args) = cli.command else {
+            panic!("expected Sol subcommand");
+        };
+        assert_eq!(args.effective_config(), None);
+        assert_eq!(args.effective_endpoint(), DEFAULT_GEYSER_ENDPOINT);
+        assert_eq!(args.effective_x_token(), None);
+        assert_eq!(args.commitment, CommitmentArg::Processed);
+        assert_eq!(args.common.effective_okx_ws_url(), None);
+        assert_eq!(args.common.effective_okx_subscribe_file(), None);
+        assert_eq!(args.common.effective_proxy(), None);
         assert_eq!(
-            cli.effective_geyser_log_path(),
+            args.effective_geyser_log_path(),
             PathBuf::from(DEFAULT_GEYSER_LOG_PATH)
         );
         assert_eq!(
-            cli.effective_okx_log_path(),
+            args.common.effective_okx_log_path(),
             PathBuf::from(DEFAULT_OKX_LOG_PATH)
         );
+    }
+
+    #[test]
+    fn bsc_subcommand_aligns_okx_gmgn_and_rpc_defaults() {
+        let cli = Cli::try_parse_from([
+            "speedtrench",
+            "bsc",
+            "--config",
+            "",
+            "--endpoint",
+            "",
+            "--rpc-log-path",
+            "",
+            "--okx-mode",
+            "public",
+            "--gmgn-mode",
+            "trenches",
+        ])
+        .expect("BSC subcommand flags should parse");
+
+        let ChainCommand::Bsc(args) = cli.command else {
+            panic!("expected Bsc subcommand");
+        };
+        assert_eq!(args.effective_config(), None);
+        assert_eq!(args.effective_endpoint(), DEFAULT_BSC_RPC_WS_ENDPOINT);
+        assert_eq!(
+            args.effective_rpc_log_path(),
+            PathBuf::from(DEFAULT_BSC_LOG_PATH)
+        );
+
+        let okx = build_okx_feeds(Chain::Bsc, &args.common).unwrap();
+        assert_eq!(okx.len(), 1);
+        assert_eq!(okx[0].chain, Chain::Bsc);
+        let sub: serde_json::Value = serde_json::from_str(&okx[0].subscribe_json).unwrap();
+        assert_eq!(sub["args"][0]["chainIndex"], "56");
+
+        let gmgn = build_gmgn_config(Chain::Bsc, &args.common)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gmgn.source_name, "gmgn:bsc");
+        assert_eq!(gmgn.query.chain, "bsc");
+        assert!(gmgn.query.launchpad_platforms.iter().any(|p| p == "fourmeme"));
+        assert!(gmgn.query.launchpad_platforms.iter().any(|p| p == "flap"));
     }
 }

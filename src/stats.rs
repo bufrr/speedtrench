@@ -511,6 +511,10 @@ fn is_okx_source(source: &str) -> bool {
 fn default_transport_label(source: &str) -> &'static str {
     if is_okx_source(source) {
         "okx-ws"
+    } else if source.starts_with("gmgn:") {
+        "gmgn-ws"
+    } else if source.starts_with("bsc:") || source.starts_with("rpc:") {
+        "bsc-rpc-ws"
     } else {
         "yellowstone-grpc"
     }

@@ -1,0 +1,13 @@
+[
+  {
+    "name": "publicnode_bsc",
+    "endpoint": "wss://bsc-rpc.publicnode.com",
+    "enabled": true
+  },
+  {
+    "name": "provider_b",
+    "endpoint": "wss://your-bsc-rpc-ws.example.com/ws",
+    "x_token_env": "BSC_RPC_TOKEN_PROVIDER_B",
+    "enabled": false
+  }
+]

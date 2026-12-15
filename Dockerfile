@@ -31,7 +31,8 @@ COPY src ./src
 RUN touch src/lib.rs src/bin/*.rs \
     && cargo clean -p speedtrench --release \
     && cargo build --release --locked --bins \
-    && target/release/speedtrench --help | grep -q -- '--geyser' \
+    && target/release/speedtrench sol --help | grep -q -- '--geyser' \
+    && target/release/speedtrench bsc --help | grep -q -- '--rpc' \
     && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
     && target/release/okx_ws_logger --help | grep -q -- '--ws-url' \
     && target/release/gmgn_ws_logger --help | grep -q -- '--chain' \
@@ -42,7 +43,7 @@ RUN touch src/lib.rs src/bin/*.rs \
 # Stage 2: Test target (`docker build --target tester .`)
 # ------------------------------------------------------------------------------
 FROM builder AS tester
-COPY geysers.example.json ./
+COPY geysers.example.json bsc_rpcs.example.json ./
 RUN cargo test --release --locked
 
 # ------------------------------------------------------------------------------
@@ -63,7 +64,7 @@ COPY --from=builder /usr/src/speedtrench/target/release/gmgn_ws_logger /usr/loca
 COPY --from=builder /usr/src/speedtrench/target/release/evm_pending_logger /usr/local/bin/evm_pending_logger
 COPY --from=builder /usr/src/speedtrench/target/release/evm_logs_logger /usr/local/bin/evm_logs_logger
 
-COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json ./
+COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json bsc_rpcs.example.json ./
 
 RUN mkdir -p /app/logs
 

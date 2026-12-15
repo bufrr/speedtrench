@@ -45,10 +45,14 @@ echo "[pre-push] 2/3 Building Dockerfile runtime image (${IMAGE_TAG})..."
 "${DOCKER[@]}" build -t "$IMAGE_TAG" .
 
 echo "[pre-push] 3/3 Smoke-testing all runtime binaries inside container..."
-"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" --help | grep -q -- '--gmgn-mode'
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --help | grep -q -- '--geyser'
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -q -- '--rpc'
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -q -- '--gmgn-mode'
 "${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -q -- '--geyser'
 "${DOCKER[@]}" run --rm --entrypoint okx_ws_logger "$IMAGE_TAG" --help | grep -q -- '--ws-url'
 "${DOCKER[@]}" run --rm --entrypoint gmgn_ws_logger "$IMAGE_TAG" --help | grep -q -- '--chain'
+"${DOCKER[@]}" run --rm --entrypoint evm_pending_logger "$IMAGE_TAG" --help | grep -q -- '--launchpad'
+"${DOCKER[@]}" run --rm --entrypoint evm_logs_logger "$IMAGE_TAG" --help | grep -q -- '--launchpad'
 
 if [[ "${SPEEDTRENCH_PRE_PUSH_LIVE:-0}" == "1" ]]; then
   echo "[pre-push] Running optional live GMGN container check (8s)..."

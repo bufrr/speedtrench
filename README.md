@@ -1,15 +1,17 @@
 # speedtrench
 
-面向 Solana Pump.fun 新币发现（`create` / `create_v2`）的高性能 Rust 工具集，支持：
+面向多链新币发现的高性能 Rust 延迟基准工具集，主程序按链区分命令（`speedtrench sol` / `speedtrench bsc`），支持：
 
-- **多节点并发监听与横向测速（混合 Yellowstone gRPC + 免 Token Solana RPC WS）**：
+- **Solana（`speedtrench sol`）多节点并发监听与横向测速（Pump.fun `create` / `create_v2`，混合 Yellowstone gRPC + 免 Token Solana RPC WS）**：
   - `https://` / `http://` 自动走 **Yellowstone gRPC (Geyser)**，完整解析顶层指令、CPI 内部指令（Bundler/Router）及 Solana v0 ALT 账户；
   - `wss://` / `ws://` 自动走 **Solana RPC `logsSubscribe`**（无需额外 `getTransaction`，如 `wss://solana-rpc.publicnode.com` 可免 Token 开箱即用），并每 10 秒发送 WebSocket Ping 统计节点 RTT；
-  - 同一进程共享单调时钟（`std::time::Instant`），输出最近秩 `Min / P25 / P50 / P75 / P90 / Max / Avg`、胜率与漏报统计。
-- **OKX WebSocket 新币推送记录与对比**：同时支持 `dex-market-memepump-new-token`（`ipublic`）与 `dex-market-meme-token-private`（`iprivate`），内置 25 秒 `ping`/`pong` 心跳与 RTT 采样。
+- **BSC（`speedtrench bsc`）多源 WS 新币测速（Four.meme V2 & Flap Portal）**：
+  - 链上通过 `eth_subscribe("logs", ...)`（默认 `wss://bsc-rpc.publicnode.com`，支持多节点 `--rpc` / `--config bsc_rpcs.json`）直接零依赖解码 Four.meme V2 `TokenCreate` 与 Flap Portal `TokenCreated` 事件，并每 10 秒采样 WS Ping RTT；
+  - 同一进程共享单调时钟（`std::time::Instant`），与 OKX BSC（`chainIndex: "56"`）、GMGN BSC 实时配对（所有 EVM `0x...` 地址统一归一化为小写），输出最近秩 `Min / P25 / P50 / P75 / P90 / Max / Avg`、胜率与漏报统计。
+- **OKX WebSocket 新币推送记录与对比**：同时支持 `dex-market-memepump-new-token`（`ipublic`，支持 Solana `501` 与 BSC `56`）与 `dex-market-meme-token-private`（`iprivate`），内置 25 秒 `ping`/`pong` 心跳与 RTT 采样。
 - **GMGN 战壕 WebSocket 新币订阅**：支持 `wss://ws.gmgn.ai/trs_ws`（`trenches_delta` / `trs_delta`），先拉取 `trenches_rank` 快照拿到 `filter_id`、`version` 与初始代币，再按 `new_creation` 实时增量订阅并输出去重后的新币信息。
 - **实时测速 + 自包含 CSP 安全 HTML 报告**：一键输出 `OKX/GMGN − 各节点`、`OKX createTime − 各节点` 与 `节点 B − 节点 A` 延迟矩阵，支持导出 JSON 摘要与零外部 CDN、零 `<script>`、零 `on*=` 的离线静态 HTML 报告（内联 CSS + 内联 SVG 水平条形图 + 节点状态/RTT/覆盖率表 + 逐代币到达时间矩阵），且自动将代理 IP 掩码为 `/24`（不暴露凭据与端口）。
-- **HTTP CONNECT 代理支持**：通过 `--proxy http://host:port`（或 `SPEEDTRENCH_PROXY`）统一代理 Yellowstone gRPC、Solana RPC WS 与 OKX WebSocket，方便经香港等出口节点实测。
+- **HTTP CONNECT 代理支持**：通过 `--proxy http://host:port`（或 `SPEEDTRENCH_PROXY`）统一代理 Yellowstone gRPC、Solana/BSC RPC WS、OKX 与 GMGN 连接，方便经香港等出口节点实测。
 
 ---
 
@@ -17,9 +19,10 @@
 
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
-| `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 单时钟多 Geyser/RPC-WS + OKX/GMGN WS 并发基准测试与 HTML/JSON 报告生成器 |
-| `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
-| `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器 |
+| `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 按链区分命令（`sol` / `bsc`）的单时钟多源并发基准测试与 HTML/JSON 报告生成器 |
+| `chain` / `bsc`（库模块） | `src/chain.rs`、`src/bsc.rs` | 链标识与地址归一化、BSC RPC WS `eth_subscribe("logs")` 与 Four.meme V2 / Flap Portal ABI 解码 |
+| `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | Solana 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
+| `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器（支持 `--chain sol\|bsc`） |
 | `gmgn_ws_logger` | `src/bin/gmgn_ws_logger.rs` | GMGN 战壕 WebSocket（`trs_ws`）新币订阅与 JSONL 记录器 |
 | `evm_logs_logger` | `src/bin/evm_logs_logger.rs` | 通用 EVM logs 监听器（`--launchpad` 选择解码器） |
 | `evm_pending_logger` | `src/bin/evm_pending_logger.rs` | 通用 EVM pending 交易监听器（`--launchpad` 选择解码器） |
@@ -33,7 +36,7 @@
 | `log_decoders`（库模块） | `src/log_decoders.rs` | logs 内置 launchpad 解码器注册表 |
 | GMGN 协议文档 | `docs/gmgn-trs-ws.md` | `trs_ws` 频道、快照、新币识别、翻译字段与实测结论 |
 | `pump_geyser.py` | `pump_geyser.py` | 零依赖 Python 备用脚本 |
-| 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`.env.example` | OKX 订阅负载与多节点示例配置（不含任何真实密钥） |
+| 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`bsc_rpcs.example.json`、`.env.example` | OKX 订阅负载与 Solana/BSC 多节点示例配置（不含任何真实密钥） |
 | 容器化配置 | `Dockerfile`、`docker-compose.yml`、`.dockerignore` | 多阶段构建镜像与一键编排 |
 
 ---
@@ -62,7 +65,7 @@ cp geysers.example.json geysers.json
 export GEYSER_X_TOKEN_PUBLICNODE_GRPC="YOUR_PUBLICNODE_GRPC_TOKEN"
 export GEYSER_X_TOKEN_PROVIDER_B="YOUR_PROVIDER_B_TOKEN"
 
-./target/release/speedtrench --config geysers.json --duration 60 --html-out logs/report.html
+./target/release/speedtrench sol --config geysers.json --duration 60 --html-out logs/report.html
 ```
 
 `geysers.example.json` 示例（支持 `"enabled": true/false` 开关，省略时默认为 `true`；默认仅启用免 Token 的 `publicnode_ws`，复制即可直接运行）：
@@ -99,7 +102,7 @@ export GEYSER_X_TOKEN_PROVIDER_B="YOUR_PROVIDER_B_TOKEN"
 ```bash
 export GEYSER_X_TOKEN_HELIUS="YOUR_HELIUS_TOKEN"
 
-./target/release/speedtrench \
+./target/release/speedtrench sol \
   --geyser publicnode_ws=wss://solana-rpc.publicnode.com \
   --geyser helius=https://your-helius-geyser.example.com:443 \
   --okx-mode public \
@@ -145,7 +148,7 @@ GEYSER_X_TOKEN="YOUR_TOKEN" \
 
 ```bash
 # 命令行传参（经 HK HTTP 代理实测 60 秒并生成 HTML 报告）
-./target/release/speedtrench \
+./target/release/speedtrench sol \
   --geyser publicnode_ws=wss://solana-rpc.publicnode.com \
   --okx-mode public \
   --proxy http://127.0.0.1:7890 \
@@ -157,16 +160,16 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 ./target/release/okx_ws_logger --duration 60
 ```
 
-> 安全提示：切勿将真实 Token、代理账号密码或私有代理 IP/端口提交到 Git 或写入示例文件；`.env`、`geysers.json` 与 `logs/` 已加入 `.gitignore`。GMGN 的 `device_id`/`tab_id` 等浏览器身份参数通常无需保密，但也建议不要提交包含真实会话信息的完整 `GMGN_WS_URL`。
+> 安全提示：切勿将真实 Token、代理账号密码或私有代理 IP/端口提交到 Git 或写入示例文件；`.env`、`geysers.json`、`bsc_rpcs.json` 与 `logs/` 已加入 `.gitignore`。GMGN 的 `device_id`/`tab_id` 等浏览器身份参数通常无需保密，但也建议不要提交包含真实会话信息的完整 `GMGN_WS_URL`。
 
 ---
 
 ## 3. 实时测速并输出 HTML 报告
 
-### 零 Token 开箱实测（PublicNode RPC WS vs OKX 公开通道）
+### Solana 零 Token 开箱实测（PublicNode RPC WS vs OKX 公开通道）
 
 ```bash
-./target/release/speedtrench \
+./target/release/speedtrench sol \
   --geyser publicnode_ws=wss://solana-rpc.publicnode.com \
   --okx-mode public \
   --duration 60 \
@@ -175,10 +178,10 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
   --html-out logs/report.html
 ```
 
-### 多 Geyser + OKX 公开/私有双通道综合测速
+### Solana 多 Geyser + OKX 公开/私有双通道综合测速
 
 ```bash
-./target/release/speedtrench \
+./target/release/speedtrench sol \
   --config geysers.json \
   --okx-mode both \
   --duration 60 \
@@ -188,10 +191,37 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 ```
 
 支持的 `--okx-mode` 选项：
-- `public`（默认）：订阅 `wss://wsdexpri.okx.com/ws/v5/ipublic`（`dex-market-memepump-new-token`，Solana `chainIndex: "501"`）
-- `private`：订阅 `wss://wsdexpri.okx.com/ws/v5/iprivate`（`dex-market-meme-token-private`）
+- `public`（默认）：订阅 `wss://wsdexpri.okx.com/ws/v5/ipublic`（`dex-market-memepump-new-token`，`sol` 自动用 `chainIndex: "501"`，`bsc` 自动用 `chainIndex: "56"`）
+- `private`：订阅 `wss://wsdexpri.okx.com/ws/v5/iprivate`（`dex-market-meme-token-private`；内置负载面向 Solana，`bsc` 需配合 `--okx-subscribe-file`）
 - `both`：同时并发订阅 `okx:ipublic` 与 `okx:iprivate`
-- `none`：仅对比多个 Geyser / RPC WS 节点，不连 OKX
+- `none`：仅对比链上节点（或 GMGN），不连 OKX
+
+### BSC 链多源 WS 测速（`speedtrench bsc`：BSC RPC WS vs OKX vs GMGN）
+
+使用 `speedtrench bsc` 进入 BSC 主网测速命令：
+- 链上默认订阅 `wss://bsc-rpc.publicnode.com` 的 `eth_subscribe("logs", ...)`，直接解码 **Four.meme V2**（`0x5c952063c7fc8610ffdb798152d69f0b9550762b` `TokenCreate`）与 **Flap Portal**（`0xe2ce6ab80874fa9fa2aae65d277dd6b8e65c9de0` `TokenCreated`）新币事件，并每 10 秒采样 WS Ping RTT；
+- `--okx-mode public` 自动订阅 OKX `dex-market-memepump-new-token`（`chainIndex: "56"`）；
+- `--gmgn-mode trenches` 自动使用 GMGN BSC 预设（`fourmeme`、`flap` 等），所有 EVM 地址自动归一化为小写 `0x...` 配对。
+
+```bash
+# 零配置开箱实测（PublicNode BSC WS vs OKX BSC vs GMGN BSC）
+./target/release/speedtrench bsc \
+  --okx-mode public \
+  --gmgn-mode trenches \
+  --duration 60 \
+  --grace 8 \
+  --summary-out logs/bsc_summary.json \
+  --html-out logs/bsc_report.html
+
+# 对比多个 BSC RPC WS 节点（或使用 --config bsc_rpcs.json）
+./target/release/speedtrench bsc \
+  --rpc publicnode_bsc=wss://bsc-rpc.publicnode.com \
+  --rpc provider_b=wss://your-bsc-rpc-ws.example.com/ws \
+  --okx-mode public \
+  --gmgn-mode trenches \
+  --duration 60 \
+  --html-out logs/bsc_report.html
+```
 
 ### 纯多节点 Geyser/RPC-WS 对比并导出 HTML 报告
 
@@ -214,16 +244,16 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 ### 将 GMGN 战壕 WS 纳入基准对比
 
 ```bash
-./target/release/speedtrench \
+# Solana 三方对比（PublicNode RPC WS vs OKX vs GMGN）
+./target/release/speedtrench sol \
   --geyser publicnode_ws=wss://solana-rpc.publicnode.com \
   --okx-mode public \
   --gmgn-mode trenches \
-  --gmgn-chain sol \
   --duration 60 \
   --html-out logs/report.html
 ```
 
-GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transport 为 `gmgn-ws`。它只把订阅后新增（不在初始 `new_creation` 快照中）的代币计入到达事件；初始快照用于避免把历史新币误判为本次发现的代币。`translation_update` 记录会写入日志，但不会作为新的到达事件计入延迟统计。需要更多平台时使用 `--gmgn-launchpad-platform Pump.fun,letsbonk`。GMGN 新币/翻译更新记录默认追加到 `logs/gmgn_ws.jsonl`。
+GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bsc`，transport 为 `gmgn-ws`。它只把订阅后新增（不在初始 `new_creation` 快照中）的代币计入到达事件；初始快照用于避免把历史新币误判为本次发现的代币。`translation_update` 记录会写入日志，但不会作为新的到达事件计入延迟统计。需要自定义平台时使用 `--gmgn-launchpad-platform Pump.fun,letsbonk`。GMGN 新币/翻译更新记录默认追加到 `logs/gmgn_ws.jsonl`。
 
 ---
 
@@ -232,10 +262,13 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 默认连接 `wss://wsdexpri.okx.com/ws/v5/iprivate`，发送内嵌的 `okx_subscribe.json`（订阅 `dex-market-meme-token-private`），将每条推送同时输出至 `stdout` 与 `logs/okx_ws.jsonl`：
 
 ```bash
-# 默认私有通道
+# 默认私有通道（Solana）
 ./target/release/okx_ws_logger
 
-# 公开通道 + 代理 + 限时 60 秒
+# BSC 公开通道（自动连接 ipublic 并订阅 chainIndex=56）
+./target/release/okx_ws_logger --chain bsc --duration 60
+
+# Solana 公开通道 + 代理 + 限时 60 秒
 ./target/release/okx_ws_logger \
   --ws-url wss://wsdexpri.okx.com/ws/v5/ipublic \
   --subscribe-file okx_subscribe_public.json \
@@ -303,7 +336,7 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 ./target/release/gmgn_ws_logger --chain robinhood --duration 60
 ```
 
-实测 BSC 返回 `bsc_nc_*`、Robinhood 返回 `rb_nc_*`，两者都能收到 `new_token` 与后续 `translation_update`。`speedtrench` 也支持 `--gmgn-chain bsc|robinhood`，但它的 Geyser/OKX 源是 Solana 的；如需跨链比较，请使用 `gmgn_ws_logger`，或接入对应链的其他数据源。
+实测 BSC 返回 `bsc_nc_*`、Robinhood 返回 `rb_nc_*`，两者都能收到 `new_token` 与后续 `translation_update`。BSC 三方延迟对比请直接使用 `speedtrench bsc --okx-mode public --gmgn-mode trenches`；Robinhood 等尚未接入链上/OKX 数据源的链可使用 `gmgn_ws_logger` 独立采集。
 
 ### 协议流程（与网页 Worker 一致）
 
@@ -460,12 +493,28 @@ GMGN 源在报告中的名称是 `gmgn:<chain>`（默认 `gmgn:sol`），transpo
 git config core.hooksPath .githooks
 ```
 
-### 三行命令零修改直接运行
+### 三行命令零修改直接运行（Solana / BSC）
 
 ```bash
+# Solana（默认服务运行 `speedtrench sol`）
 cp geysers.example.json geysers.json
 cp .env.example .env
 docker compose up -d
+
+# BSC 三方对比（专用服务运行 `speedtrench bsc`：PublicNode BSC WS vs OKX vs GMGN）
+docker compose --profile bsc run --rm speedtrench_bsc
+```
+
+也可以直接用 `docker run` 按子命令运行：
+
+```bash
+# BSC 60 秒实测并导出 JSON + HTML 报告
+docker run --rm --user "$(id -u):$(id -g)" -v "$(pwd)/logs:/app/logs" \
+  speedtrench:latest bsc \
+  --okx-mode public --gmgn-mode trenches \
+  --duration 60 --grace 8 \
+  --summary-out /app/logs/bsc_summary.json \
+  --html-out /app/logs/bsc_report.html
 ```
 
 查看实时日志与输出的 JSON 结果：
@@ -475,19 +524,19 @@ docker compose logs -f speedtrench
 cat ./logs/summary.json
 ```
 
-### 启用多个 Geyser 节点与常用 `.env` 参数
+### 启用多个节点与常用 `.env` 参数
 
-1. 编辑 `geysers.json`：将需要测速的节点改为 `"enabled": true`（或新增任意 Yellowstone gRPC `https://...` / Solana RPC WS `wss://...` 节点）。
+1. 编辑 `geysers.json`（Solana）或复制 `bsc_rpcs.example.json` 为 `bsc_rpcs.json`（BSC）：将需要测速的节点改为 `"enabled": true`。
 2. 编辑 `.env` 配置对应 Token 与测速参数（`env_file: [.env]` 会自动把全部 `GEYSER_X_TOKEN_<NAME>` 注入容器）：
-   - `DURATION=60`：测速时长（秒）；设为 `0` 表示持续运行直到执行 `docker compose stop`（已优雅捕获 `SIGTERM`，停止时自动刷盘输出 `./logs/summary.json`）
+   - `DURATION=60`：测速时长（秒）；设为 `0` 表示持续运行直到执行 `docker compose stop`（已优雅捕获 `SIGTERM`，停止时自动刷盘输出 JSON 报告）
    - `GRACE=8`：结束后的迟到配对宽限期（秒）
    - `OKX_MODE=public`：`public` | `private` | `both` | `none`
-   - `GMGN_MODE=none`：`none` | `trenches`；设为 `trenches` 时基准测试会同时接入 GMGN 战壕 WS（详细参数见第 5 节）
-   - `GMGN_CHAIN=sol`：`sol` | `bsc` | `robinhood`；默认过滤按链自动选择，其他链需显式指定过滤参数
+   - `GMGN_MODE=none`：`none` | `trenches`；`speedtrench`（Solana）的 GMGN 开关
+   - `BSC_GMGN_MODE=trenches`：`speedtrench_bsc`（BSC）的 GMGN 开关，默认开启
    - `SPEEDTRENCH_PROXY=http://host.docker.internal:7890`：可选 HTTP CONNECT 代理
 3. 重新运行 `docker compose up -d`（如需后台长期运行独立工具，使用 `docker compose --profile tools up -d pump_geyser_parser okx_ws_logger gmgn_ws_logger evm_logs_logger evm_pending_logger`）。
 
-> 提示：如需额外生成离线 HTML 报告，仍可手动传入可选参数 `--html-out /app/logs/report.html`（如 `docker compose run --rm speedtrench --duration 60 --summary-out /app/logs/summary.json --html-out /app/logs/report.html`）。如需指定宿主机 UID/GID，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中配置 `user:`。
+> 提示：如需额外生成离线 HTML 报告，可手动传入可选参数 `--html-out /app/logs/report.html`（如 `docker compose run --rm speedtrench sol --duration 60 --summary-out /app/logs/summary.json --html-out /app/logs/report.html`）。如需指定宿主机 UID/GID，可传入 `--user "$(id -u):$(id -g)"` 或在 `docker-compose.yml` 中配置 `user:`。
 
 ---
 

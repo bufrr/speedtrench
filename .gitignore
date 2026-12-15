@@ -2,6 +2,7 @@
 /logs
 .env
 geysers.json
+bsc_rpcs.json
 *.html
 __pycache__
 *.pyc

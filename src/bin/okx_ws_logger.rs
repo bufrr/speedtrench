@@ -11,8 +11,13 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
-    JsonlWriter, non_empty_or,
-    okx::{OKX_PRIVATE_WS_URL, OkxWsLogEntry, OkxWsMessage, run_okx_ws_stream},
+    JsonlWriter,
+    chain::{Chain, parse_chain_or_default},
+    non_empty_or,
+    okx::{
+        OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage,
+        build_public_subscribe_json, run_okx_ws_stream,
+    },
     optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
 };
 
@@ -26,9 +31,18 @@ const LOG_PATH: &str = "logs/okx_ws.jsonl";
     about = "Subscribe to OKX WebSocket new-token channel and log raw frames to stdout + JSONL"
 )]
 struct Cli {
-    /// OKX WebSocket URL
-    #[arg(long, env = "OKX_WS_URL", default_value = WS_URL)]
-    ws_url: String,
+    /// Target chain for token extraction (sol or bsc, default: sol)
+    #[arg(
+        long,
+        env = "SPEEDTRENCH_CHAIN",
+        default_value = "sol",
+        value_parser = parse_chain_or_default
+    )]
+    chain: Chain,
+
+    /// OKX WebSocket URL (defaults to iprivate for sol, ipublic for bsc)
+    #[arg(long, env = "OKX_WS_URL")]
+    ws_url: Option<String>,
 
     /// Optional JSON file overriding the built-in okx_subscribe.json payload
     #[arg(long, env = "OKX_SUBSCRIBE_FILE")]
@@ -53,7 +67,19 @@ struct Cli {
 
 impl Cli {
     fn effective_ws_url(&self) -> String {
-        non_empty_or(&self.ws_url, WS_URL).to_owned()
+        optional_non_empty_str(self.ws_url.as_deref())
+            .unwrap_or(match self.chain {
+                Chain::Sol => WS_URL,
+                Chain::Bsc => OKX_PUBLIC_WS_URL,
+            })
+            .to_owned()
+    }
+
+    fn default_subscribe_json(&self) -> String {
+        match self.chain {
+            Chain::Sol => SUBSCRIPTION_JSON.to_owned(),
+            Chain::Bsc => build_public_subscribe_json(Chain::Bsc),
+        }
     }
 
     fn effective_subscribe_file(&self) -> Option<PathBuf> {
@@ -89,7 +115,7 @@ async fn main() -> Result<()> {
     let subscribe_json = match subscribe_file.as_deref() {
         Some(path) => std::fs::read_to_string(path)
             .with_context(|| format!("failed to read subscribe file {}", path.display()))?,
-        None => SUBSCRIPTION_JSON.to_owned(),
+        None => cli.default_subscribe_json(),
     };
 
     // Validate JSON syntax before opening the WebSocket connection.
@@ -107,6 +133,7 @@ async fn main() -> Result<()> {
 
     let worker = tokio::spawn(run_okx_ws_stream(
         "okx:ws".to_owned(),
+        cli.chain,
         ws_url,
         subscribe_json,
         proxy,
@@ -210,5 +237,16 @@ mod tests {
         assert_eq!(cli.effective_subscribe_file(), None);
         assert_eq!(cli.effective_log_path(), PathBuf::from(LOG_PATH));
         assert_eq!(cli.effective_proxy(), None);
+    }
+
+    #[test]
+    fn cli_defaults_to_public_bsc_channel_when_chain_is_bsc() {
+        let cli = Cli::try_parse_from(["okx_ws_logger", "--chain", "bsc"])
+            .expect("bsc chain flag should parse");
+        assert_eq!(cli.chain, Chain::Bsc);
+        assert_eq!(cli.effective_ws_url(), OKX_PUBLIC_WS_URL);
+        let sub: serde_json::Value =
+            serde_json::from_str(&cli.default_subscribe_json()).expect("valid bsc subscribe json");
+        assert_eq!(sub["args"][0]["chainIndex"], "56");
     }
 }
