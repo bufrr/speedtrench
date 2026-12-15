@@ -5,10 +5,10 @@
 # ------------------------------------------------------------------------------
 FROM rust:1-slim-bookworm AS builder
 
-# Native toolchain for `ring` and `zstd-sys` across amd64 & arm64
-# (TLS uses pure rustls — no OpenSSL; yellowstone-grpc-proto bundles vendored protoc).
+# Native toolchain for `ring`, `zstd-sys`, and `btls-sys` (BoringSSL) across amd64 & arm64
+# (yellowstone-grpc-proto bundles vendored protoc).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config \
+    && apt-get install -y --no-install-recommends ca-certificates build-essential pkg-config cmake \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/speedtrench

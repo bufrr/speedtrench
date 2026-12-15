@@ -18,8 +18,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
-tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "fs", "sync", "process"] }
+wreq = { version = "6.0.0-rc.31", features = ["json", "gzip", "brotli"] }
+wreq-util = "3.0.0-rc.14"
+tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "fs", "sync"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 tonic = { version = "0.14", features = ["tls-ring", "tls-native-roots", "tls-webpki-roots"] }

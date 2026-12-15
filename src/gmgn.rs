@@ -1,7 +1,5 @@
 use std::{
     collections::HashMap,
-    process::Stdio,
-    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -21,6 +19,7 @@ use tokio_tungstenite::{
 };
 use tracing::{debug, error, info, warn};
 use url::Url;
+use wreq_util::Emulation;
 
 use crate::{
     init_crypto_provider, now_utc, proxy::connect_via_http_proxy, stats::SourceTelemetryEvent,
@@ -872,14 +871,11 @@ fn parse_heartbeat_client_ts(value: &Value) -> Option<i64> {
     item.get("client_ts").and_then(value_to_i64)
 }
 
-/// Build a GMGN HTTP snapshot client. `curl` is used automatically when the
-/// reqwest request is rejected by Cloudflare (HTTP 401/403 or a challenge page),
-/// because GMGN's edge sometimes rejects non-curl TLS/HTTP fingerprints.
+/// GMGN HTTP snapshot client using browser TLS/HTTP2 emulation (`wreq` + BoringSSL)
+/// so Cloudflare edge checks pass natively in Rust without spawning `curl`.
 struct GmgnHttpClient {
-    client: reqwest::Client,
+    client: wreq::Client,
     http_base: String,
-    proxy_url: Option<String>,
-    curl_forced: AtomicBool,
 }
 
 impl GmgnHttpClient {
@@ -895,20 +891,19 @@ impl GmgnHttpClient {
             HeaderValue::from_static(GMGN_DEFAULT_ACCEPT_LANGUAGE),
         );
         headers.insert(
-            "user-agent",
-            HeaderValue::from_static(GMGN_DEFAULT_USER_AGENT),
+            "content-type",
+            HeaderValue::from_static("application/json"),
         );
-        headers.insert("content-type", HeaderValue::from_static("application/json"));
 
-        let mut builder = reqwest::Client::builder()
-            .http1_only()
+        let mut builder = wreq::Client::builder()
+            .emulation(Emulation::Chrome131)
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none());
+            .redirect(wreq::redirect::Policy::none());
         if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
             builder =
-                builder.proxy(reqwest::Proxy::all(proxy).context("invalid GMGN HTTP proxy URL")?);
+                builder.proxy(wreq::Proxy::all(proxy).context("invalid GMGN HTTP proxy URL")?);
         }
         let client = builder
             .build()
@@ -917,8 +912,6 @@ impl GmgnHttpClient {
         Ok(Self {
             client,
             http_base: http_base.trim_end_matches('/').to_owned(),
-            proxy_url: proxy_url.map(str::to_owned),
-            curl_forced: AtomicBool::new(false),
         })
     }
 
@@ -984,42 +977,6 @@ impl GmgnHttpClient {
     }
 
     async fn post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
-        if self.curl_forced.load(Ordering::Relaxed) {
-            return self.curl_post(api, body).await;
-        }
-
-        match self.reqwest_post(api, body).await {
-            Ok((status, text)) => {
-                if matches!(status, 401 | 403) || is_cloudflare_challenge(&text) {
-                    warn!(
-                        status,
-                        "GMGN HTTP API rejected the reqwest request with a Cloudflare challenge; retrying via curl"
-                    );
-                    self.curl_forced.store(true, Ordering::Relaxed);
-                    self.curl_post(api, body).await
-                } else {
-                    Ok((status, text))
-                }
-            }
-            Err(err) => {
-                warn!(
-                    error = %format!("{err:#}"),
-                    "GMGN HTTP API request failed via reqwest; retrying via curl"
-                );
-                match self.curl_post(api, body).await {
-                    Ok(result) => {
-                        self.curl_forced.store(true, Ordering::Relaxed);
-                        Ok(result)
-                    }
-                    Err(curl_err) => Err(anyhow!(
-                        "GMGN HTTP request failed via reqwest ({err:#}) and curl fallback ({curl_err:#})"
-                    )),
-                }
-            }
-        }
-    }
-
-    async fn reqwest_post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
         let resp = self
             .client
             .post(self.api_url(api))
@@ -1029,78 +986,11 @@ impl GmgnHttpClient {
             .with_context(|| format!("GMGN {} HTTP request failed", api.path()))?;
         let status = resp.status().as_u16();
         let text = resp.text().await.context("failed to read GMGN HTTP body")?;
-        Ok((status, text))
-    }
-
-    async fn curl_post(&self, api: GmgnApiVersion, body: &str) -> Result<(u16, String)> {
-        let url = self.api_url(api);
-        let mut cmd = tokio::process::Command::new("curl");
-        cmd.arg("--http1.1")
-            .arg("-sS")
-            .arg("--max-time")
-            .arg("20")
-            .arg("-X")
-            .arg("POST");
-        if let Some(proxy) = self.proxy_url.as_deref()
-            && !proxy.trim().is_empty()
-        {
-            // Pass the proxy through the environment rather than the command
-            // line so credentials never appear in the local process list.
-            let proxy = proxy.trim();
-            cmd.env("https_proxy", proxy)
-                .env("http_proxy", proxy)
-                .env_remove("no_proxy")
-                .env_remove("NO_PROXY");
-        }
-        cmd.arg(&url)
-            .arg("-H")
-            .arg("Origin: https://gmgn.ai")
-            .arg("-H")
-            .arg("Referer: https://gmgn.ai/")
-            .arg("-H")
-            .arg("Cache-Control: no-cache")
-            .arg("-H")
-            .arg("Pragma: no-cache")
-            .arg("-H")
-            .arg(format!("Accept-Language: {}", GMGN_DEFAULT_ACCEPT_LANGUAGE))
-            .arg("-H")
-            .arg(format!("User-Agent: {}", GMGN_DEFAULT_USER_AGENT))
-            .arg("-H")
-            .arg("Content-Type: application/json")
-            .arg("--data-binary")
-            .arg(body)
-            .arg("-w")
-            .arg("\n%{http_code}");
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let output = cmd
-            .output()
-            .await
-            .context("failed to spawn curl for GMGN HTTP API; install curl or use a network where reqwest is accepted")?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if !output.status.success() && stdout.trim().is_empty() {
-            bail!("curl failed for GMGN HTTP API: {stderr}");
-        }
-        let (text, status) = match stdout.rfind('\n') {
-            Some(idx) => {
-                let (body, code) = stdout.split_at(idx);
-                let code = code.trim().parse::<u16>().unwrap_or(0);
-                (body.to_owned(), code)
-            }
-            None => (stdout, 0),
-        };
-        if status == 0 {
+        if matches!(status, 401 | 403) || is_cloudflare_challenge(&text) {
             bail!(
-                "curl did not return a GMGN HTTP status{}",
-                if stderr.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {stderr}")
-                }
+                "GMGN {} HTTP request rejected by Cloudflare (HTTP {})",
+                api.path(),
+                status
             );
         }
         Ok((status, text))
