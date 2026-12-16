@@ -521,6 +521,11 @@ cp geysers.example.json geysers.json
 cp .env.example .env
 docker compose up -d
 
+# Solana 原始 UDP Shreds 对比（专用服务 `speedtrench_shred`，默认 host 网络免 UDP NAT 丢包）
+# 注意：使用 `run --rm` 或显式指定服务名 `up speedtrench_shred`，避免同时拉起默认 `speedtrench`
+SHRED_UDP_ENDPOINTS=local_shred=udp://0.0.0.0:8001 \
+  docker compose --profile shred run --rm speedtrench_shred
+
 # BSC 三方对比（专用服务运行 `speedtrench bsc`：PublicNode BSC WS vs OKX vs GMGN）
 docker compose --profile bsc run --rm speedtrench_bsc
 ```

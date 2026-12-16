@@ -70,5 +70,9 @@ COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json bsc_rpcs.
 
 RUN mkdir -p /app/logs
 
+# Optional default port for raw Solana UDP shreds ingestion (`--shred` / `udp://0.0.0.0:8001`).
+# For high-PPS live shreds or multicast, prefer `--network host` over bridged UDP NAT.
+EXPOSE 8001/udp
+
 ENTRYPOINT ["speedtrench"]
 CMD ["--help"]

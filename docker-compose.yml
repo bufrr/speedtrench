@@ -1,18 +1,22 @@
 services:
   # ----------------------------------------------------------------------------
-  # Solana single-clock benchmark: Yellowstone gRPC / RPC WS vs OKX / GMGN WS
+  # Solana single-clock benchmark: Yellowstone gRPC / RPC WS / UDP Shreds vs OKX / GMGN WS
   #
   # Zero-edit quickstart (Solana):
   #   cp geysers.example.json geysers.json
   #   cp .env.example .env
   #   docker compose up -d
   #
+  # Solana raw UDP Shreds benchmark (host network for zero-NAT high-PPS UDP & multicast):
+  #   SHRED_UDP_ENDPOINTS=local_shred=udp://0.0.0.0:8001 \
+  #     docker compose --profile shred run --rm speedtrench_shred
+  #
   # BSC 3-way quickstart (PublicNode BSC WS vs OKX vs GMGN):
   #   docker compose --profile bsc run --rm speedtrench_bsc
   #
-  # Outputs JSON summary to ./logs/summary.json (or ./logs/bsc_summary.json for
-  # BSC) plus raw JSONL feeds under ./logs/. Set DURATION=0 in .env to run
-  # continuously until `docker compose stop`.
+  # Outputs JSON summary to ./logs/summary.json (or ./logs/shred_summary.json /
+  # ./logs/bsc_summary.json) plus raw JSONL feeds under ./logs/. Set DURATION=0
+  # in .env to run continuously until `docker compose stop`.
   # ----------------------------------------------------------------------------
   speedtrench:
     build: .
@@ -46,6 +50,54 @@ services:
       - ${GRACE:-8}
       - --summary-out
       - /app/logs/summary.json
+
+  # ----------------------------------------------------------------------------
+  # Dedicated Solana raw UDP Shreds benchmark (host network: zero UDP NAT overhead,
+  # supports 127.0.0.1 forwarded shreds, multicast, and host-local Yellowstone gRPC)
+  # Start ONLY this service with:
+  #   docker compose --profile shred run --rm speedtrench_shred
+  # or:
+  #   docker compose --profile shred up speedtrench_shred
+  # ----------------------------------------------------------------------------
+  speedtrench_shred:
+    build: .
+    image: speedtrench:latest
+    profiles: ["shred"]
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - GEYSER_CONFIG=${GEYSER_CONFIG:-geysers.json}
+      - GEYSER_ENDPOINTS=${GEYSER_ENDPOINTS:-}
+      - SHRED_UDP_ENDPOINTS=${SHRED_UDP_ENDPOINTS:-local_shred=udp://0.0.0.0:8001}
+      - GEYSER_ENDPOINT=${GEYSER_ENDPOINT:-wss://solana-rpc.publicnode.com}
+      - GEYSER_X_TOKEN=${GEYSER_X_TOKEN:-}
+      - GEYSER_COMMITMENT=${GEYSER_COMMITMENT:-processed}
+      - OKX_LOG_PATH=/app/logs/shred_okx_ws.jsonl
+      - GMGN_LOG_PATH=/app/logs/shred_gmgn_ws.jsonl
+      - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    volumes:
+      - ./logs:/app/logs
+      - ./geysers.json:/app/geysers.json:ro
+    command:
+      - sol
+      - --okx-mode
+      - ${OKX_MODE:-public}
+      - --gmgn-mode
+      - ${GMGN_MODE:-none}
+      - --duration
+      - ${DURATION:-60}
+      - --grace
+      - ${GRACE:-8}
+      - --geyser-log-path
+      - /app/logs/shred_pump.jsonl
+      - --okx-log-path
+      - /app/logs/shred_okx_ws.jsonl
+      - --gmgn-log-path
+      - /app/logs/shred_gmgn_ws.jsonl
+      - --summary-out
+      - /app/logs/shred_summary.json
 
   # ----------------------------------------------------------------------------
   # Dedicated BSC 3-way benchmark (BSC RPC WS vs OKX vs GMGN)
@@ -119,6 +171,31 @@ services:
     command:
       - --log-path
       - /app/logs/pump_geyser.jsonl
+    restart: unless-stopped
+
+  # ----------------------------------------------------------------------------
+  # Continuous raw UDP Shreds Pump.fun detector (host network, pre-exec JSONL)
+  # Start with: docker compose --profile tools up -d shred_udp_parser
+  # ----------------------------------------------------------------------------
+  shred_udp_parser:
+    build: .
+    image: speedtrench:latest
+    profiles: ["tools"]
+    network_mode: host
+    entrypoint: ["pump_geyser_parser"]
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - GEYSER_CONFIG=
+      - GEYSER_ENDPOINTS=
+      - SHRED_UDP_ENDPOINTS=${SHRED_UDP_ENDPOINTS:-local_shred=udp://0.0.0.0:8001}
+      - PUMP_GEYSER_LOG_PATH=/app/logs/shred_pump.jsonl
+    volumes:
+      - ./logs:/app/logs
+    command:
+      - --log-path
+      - /app/logs/shred_pump.jsonl
     restart: unless-stopped
 
   # ----------------------------------------------------------------------------
