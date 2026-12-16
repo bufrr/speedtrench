@@ -19,6 +19,12 @@ pub const PUMP_PROGRAM_ID: [u8; 32] = [
 /// Pump.fun mint_authority PDA (`seeds=["mint-authority"]`), mentioned only on `create` / `create_v2`.
 pub const PUMP_MINT_AUTHORITY_STR: &str = "TSLvdd1pWpHVjahSpsvCXUbgwsL3JAcvokwaKt1eokM";
 
+/// Pre-decoded 32-byte Pump.fun mint_authority PDA for zero-allocation matching on raw shreds.
+pub const PUMP_MINT_AUTHORITY: [u8; 32] = [
+    6, 197, 193, 206, 99, 141, 37, 103, 210, 100, 104, 176, 94, 185, 81, 209, 162, 141, 204, 110,
+    18, 52, 130, 181, 198, 117, 20, 151, 112, 230, 43, 242,
+];
+
 /// SPL Token-2022 Program ID (used by Pump.fun `create_v2`).
 pub const TOKEN_2022_PROGRAM_ID: [u8; 32] = [
     6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
@@ -36,6 +42,9 @@ pub const CREATE_EVENT_DISCRIMINATOR: [u8; 8] = [27, 114, 169, 77, 222, 235, 99,
 
 /// Mint account index in both `create` and `create_v2` instruction account lists (per official Pump.fun IDL).
 const MINT_ACCOUNT_INDEX_IN_IX: usize = 0;
+
+/// Mint authority PDA index in both `create` and `create_v2` instruction account lists (per official Pump.fun IDL).
+const MINT_AUTHORITY_ACCOUNT_INDEX_IN_IX: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CreateKind {
@@ -76,7 +85,98 @@ pub struct CoinEvent {
     pub signature: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// True when decoded pre-execution (e.g. from raw UDP shreds) without transaction status meta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_exec: bool,
     pub coin: NewCoin,
+}
+
+/// Borrowed compiled instruction from a raw deshredded Solana transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct RawCompiledInstruction<'a> {
+    pub program_id_index: u8,
+    pub accounts: &'a [u8],
+    pub data: &'a [u8],
+}
+
+/// Extract Pump.fun `create` / `create_v2` events from raw top-level instructions of an
+/// unexecuted transaction (e.g. reconstructed from raw UDP shreds).
+///
+/// Notes on pre-execution parsing without `TransactionStatusMeta`:
+/// - Execution status (`err`) is unknown; `pre_exec` is recorded on every emitted [`CoinEvent`].
+/// - Only top-level instructions exist pre-execution (CPI inner instructions are unavailable).
+/// - `mint` is always a transaction signer for `create` / `create_v2` and therefore always lives
+///   in `static_account_keys`. If `program_id_index` references an ALT-loaded key in a v0 tx,
+///   we still match safely when `accounts[1]` resolves statically to [`PUMP_MINT_AUTHORITY`].
+pub fn parse_raw_transaction_instructions(
+    slot: u64,
+    sig_bytes: &[u8],
+    static_account_keys: &[[u8; 32]],
+    instructions: &[RawCompiledInstruction<'_>],
+    observed_at: &str,
+    source: Option<&str>,
+    pre_exec: bool,
+) -> Vec<CoinEvent> {
+    if sig_bytes.is_empty() || static_account_keys.is_empty() || instructions.is_empty() {
+        return Vec::new();
+    }
+
+    let mut events = Vec::new();
+    let mut cached_signature: Option<String> = None;
+
+    for ix in instructions {
+        let program_idx = ix.program_id_index as usize;
+        let is_pump_program = if let Some(program_key) = static_account_keys.get(program_idx) {
+            *program_key == PUMP_PROGRAM_ID
+        } else {
+            // ALT-loaded program ID in a v0 transaction: verify account[1] is Pump.fun's unique
+            // mint_authority PDA so unrelated Anchor `create` instructions never false-match.
+            ix.accounts
+                .get(MINT_AUTHORITY_ACCOUNT_INDEX_IN_IX)
+                .and_then(|&idx| static_account_keys.get(idx as usize))
+                .is_some_and(|key| *key == PUMP_MINT_AUTHORITY)
+        };
+        if !is_pump_program {
+            continue;
+        }
+
+        let Some((instruction, payload)) = match_create_discriminator(ix.data) else {
+            continue;
+        };
+
+        let Some(&mint_idx) = ix.accounts.get(MINT_ACCOUNT_INDEX_IN_IX) else {
+            continue;
+        };
+        let Some(mint_bytes) = static_account_keys.get(mint_idx as usize) else {
+            continue;
+        };
+
+        let Some((name, symbol, uri)) = decode_create_metadata_args(payload) else {
+            continue;
+        };
+
+        let signature = cached_signature
+            .get_or_insert_with(|| bs58::encode(sig_bytes).into_string())
+            .clone();
+        let mint = bs58::encode(mint_bytes).into_string();
+
+        events.push(CoinEvent {
+            slot,
+            observed_at: observed_at.to_owned(),
+            signature,
+            source: source.map(str::to_owned),
+            pre_exec,
+            coin: NewCoin {
+                mint,
+                name,
+                symbol,
+                uri,
+                instruction,
+            },
+        });
+    }
+
+    events
 }
 
 /// Extract all `create` and `create_v2` events from a Yellowstone `SubscribeUpdateTransaction`.
@@ -250,6 +350,7 @@ pub fn parse_logs_notification(
                 observed_at: observed_at.to_owned(),
                 signature: signature.to_owned(),
                 source: source.map(str::to_owned),
+                pre_exec: false,
                 coin: NewCoin {
                     mint,
                     name,
@@ -352,6 +453,7 @@ fn try_parse_instruction(
         observed_at: observed_at.to_owned(),
         signature,
         source: source.map(str::to_owned),
+        pre_exec: false,
         coin: NewCoin {
             mint,
             name,
@@ -475,6 +577,94 @@ mod tests {
     fn program_id_constant_matches_base58() {
         let decoded = bs58::decode(PUMP_PROGRAM_ID_STR).into_vec().unwrap();
         assert_eq!(decoded.as_slice(), &PUMP_PROGRAM_ID);
+        let decoded_auth = bs58::decode(PUMP_MINT_AUTHORITY_STR).into_vec().unwrap();
+        assert_eq!(decoded_auth.as_slice(), &PUMP_MINT_AUTHORITY);
+    }
+
+    #[test]
+    fn parses_raw_transaction_instructions_static_and_alt_program_fallback() {
+        let mint1 = [12u8; 32];
+        let mint2 = [13u8; 32];
+        let other_program = [99u8; 32];
+        let sig = [77u8; 64];
+
+        let create_data = build_create_ix_data(
+            CREATE_DISCRIMINATOR,
+            "Shred Coin",
+            "SHRD",
+            "https://ipfs.io/ipfs/QmShred1",
+            &[1u8; 32],
+        );
+        let create_v2_data = build_create_ix_data(
+            CREATE_V2_DISCRIMINATOR,
+            "Shred V2",
+            "SHR2",
+            "https://ipfs.io/ipfs/QmShred2",
+            &[2u8; 32],
+        );
+
+        let keys = [
+            mint1,
+            mint2,
+            PUMP_PROGRAM_ID,
+            PUMP_MINT_AUTHORITY,
+            other_program,
+        ];
+        let ixs = [
+            // Static Pump.fun program create
+            RawCompiledInstruction {
+                program_id_index: 2,
+                accounts: &[0, 3],
+                data: &create_data,
+            },
+            // ALT-loaded program ID (index 9 >= keys.len()), verified via PUMP_MINT_AUTHORITY at accounts[1]
+            RawCompiledInstruction {
+                program_id_index: 9,
+                accounts: &[1, 3],
+                data: &create_v2_data,
+            },
+            // Unrelated static program with same Anchor `create` discriminator must NOT match
+            RawCompiledInstruction {
+                program_id_index: 4,
+                accounts: &[0, 3],
+                data: &create_data,
+            },
+            // ALT-loaded unrelated program without PUMP_MINT_AUTHORITY must NOT match
+            RawCompiledInstruction {
+                program_id_index: 9,
+                accounts: &[0, 4],
+                data: &create_data,
+            },
+        ];
+
+        let events = parse_raw_transaction_instructions(
+            420_000_001,
+            &sig,
+            &keys,
+            &ixs,
+            "2026-12-16T06:00:00.000Z",
+            Some("local_shred"),
+            true,
+        );
+        assert_eq!(events.len(), 2);
+        assert!(events[0].pre_exec);
+        assert_eq!(events[0].coin.instruction, CreateKind::Create);
+        assert_eq!(events[0].coin.mint, bs58::encode(mint1).into_string());
+        assert_eq!(events[0].coin.symbol, "SHRD");
+        assert_eq!(events[0].coin.uri, "https://ipfs.io/ipfs/QmShred1");
+
+        assert!(events[1].pre_exec);
+        assert_eq!(events[1].coin.instruction, CreateKind::CreateV2);
+        assert_eq!(events[1].coin.mint, bs58::encode(mint2).into_string());
+        assert_eq!(events[1].coin.symbol, "SHR2");
+
+        let json_pre = serde_json::to_string(&events[0]).unwrap();
+        assert!(json_pre.contains(r#""pre_exec":true"#));
+
+        let mut confirmed = events[0].clone();
+        confirmed.pre_exec = false;
+        let json_confirmed = serde_json::to_string(&confirmed).unwrap();
+        assert!(!json_confirmed.contains("pre_exec"));
     }
 
     #[test]
@@ -817,6 +1007,7 @@ mod tests {
             observed_at: "2026-12-14T06:32:33.123Z".to_owned(),
             signature: "Sig111".to_owned(),
             source: None,
+            pre_exec: false,
             coin: coin.clone(),
         };
         assert_eq!(

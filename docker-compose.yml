@@ -23,10 +23,14 @@ services:
       - RUST_LOG=${RUST_LOG:-info}
       - GEYSER_CONFIG=${GEYSER_CONFIG:-geysers.json}
       - GEYSER_ENDPOINTS=${GEYSER_ENDPOINTS:-}
+      - SHRED_UDP_ENDPOINTS=${SHRED_UDP_ENDPOINTS:-}
       - GEYSER_ENDPOINT=${GEYSER_ENDPOINT:-wss://solana-rpc.publicnode.com}
       - GEYSER_X_TOKEN=${GEYSER_X_TOKEN:-}
       - GEYSER_COMMITMENT=${GEYSER_COMMITMENT:-processed}
       - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
+    # Uncomment when receiving raw Solana UDP shreds inside container (or use `network_mode: host`):
+    # ports:
+    #   - "8001:8001/udp"
     volumes:
       - ./logs:/app/logs
       - ./geysers.json:/app/geysers.json:ro
@@ -100,11 +104,15 @@ services:
       - RUST_LOG=${RUST_LOG:-info}
       - GEYSER_CONFIG=${GEYSER_CONFIG:-geysers.json}
       - GEYSER_ENDPOINTS=${GEYSER_ENDPOINTS:-}
+      - SHRED_UDP_ENDPOINTS=${SHRED_UDP_ENDPOINTS:-}
       - GEYSER_ENDPOINT=${GEYSER_ENDPOINT:-wss://solana-rpc.publicnode.com}
       - GEYSER_X_TOKEN=${GEYSER_X_TOKEN:-}
       - GEYSER_COMMITMENT=${GEYSER_COMMITMENT:-processed}
       - SPEEDTRENCH_PROXY=${SPEEDTRENCH_PROXY:-}
       - PUMP_GEYSER_LOG_PATH=/app/logs/pump_geyser.jsonl
+    # Uncomment when receiving raw Solana UDP shreds inside container (or use `network_mode: host`):
+    # ports:
+    #   - "8001:8001/udp"
     volumes:
       - ./logs:/app/logs
       - ./geysers.json:/app/geysers.json:ro

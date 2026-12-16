@@ -25,5 +25,10 @@
     "x_token_env": "GEYSER_X_TOKEN_PROVIDER_B",
     "commitment": "processed",
     "enabled": false
+  },
+  {
+    "name": "local_shred",
+    "endpoint": "udp://0.0.0.0:8001",
+    "enabled": false
   }
 ]

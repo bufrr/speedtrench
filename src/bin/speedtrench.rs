@@ -72,7 +72,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ChainCommand {
-    /// Benchmark Solana Pump.fun feeds (Yellowstone gRPC / Solana RPC WS vs OKX / GMGN WS)
+    /// Benchmark Solana Pump.fun feeds (Yellowstone gRPC / Solana RPC WS / raw UDP Shreds vs OKX / GMGN WS)
     Sol(SolArgs),
     /// Benchmark BSC new-token feeds (BSC RPC WS Four.meme & Flap vs OKX / GMGN WS)
     Bsc(BscArgs),
@@ -80,9 +80,13 @@ enum ChainCommand {
 
 #[derive(Debug, Args)]
 struct SolArgs {
-    /// Repeatable Solana endpoint spec: `name=https://host:443[|token]` or `name=wss://host[|token]`
+    /// Repeatable Solana endpoint spec: `name=https://host:443[|token]`, `name=wss://host[|token]`, or `name=udp://host:port`
     #[arg(long = "geyser", value_name = "NAME=URL[|TOKEN]")]
     geysers: Vec<String>,
+
+    /// Repeatable raw Solana UDP shred listener spec: `name=udp://0.0.0.0:8001[?shred_version=N&multicast=IP]` or `name=0.0.0.0:8001`
+    #[arg(long = "shred", value_name = "NAME=UDP_ADDR")]
+    shreds: Vec<String>,
 
     /// Path to multi-endpoint Solana JSON config file (array of endpoint objects)
     #[arg(long, env = "GEYSER_CONFIG")]
@@ -434,11 +438,14 @@ async fn main() -> Result<()> {
         match cli.command {
             ChainCommand::Sol(args) => {
                 let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+                let env_shreds = std::env::var("SHRED_UDP_ENDPOINTS").ok();
                 let config_path = args.effective_config();
                 let eps = resolve_geyser_endpoints(
                     config_path.as_deref(),
                     &args.geysers,
+                    &args.shreds,
                     env_endpoints.as_deref(),
+                    env_shreds.as_deref(),
                     args.effective_endpoint(),
                     args.effective_x_token(),
                     args.commitment,
@@ -478,7 +485,7 @@ async fn main() -> Result<()> {
     let multi_bsc = bsc_endpoints.len() >= 2;
     let mut initial_sources: Vec<String> = Vec::new();
     for ep in &sol_endpoints {
-        initial_sources.push(format!("geyser:{}", ep.name));
+        initial_sources.push(ep.source_label());
     }
     for ep in &bsc_endpoints {
         initial_sources.push(format!("bsc:{}", ep.name));
@@ -512,7 +519,7 @@ async fn main() -> Result<()> {
     let mut tracker = LatencyTracker::new(initial_sources.clone());
     tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
     for ep in &sol_endpoints {
-        tracker.set_source_transport(&format!("geyser:{}", ep.name), ep.transport().as_str());
+        tracker.set_source_transport(&ep.source_label(), ep.transport().as_str());
     }
     for ep in &bsc_endpoints {
         tracker.set_source_transport(&format!("bsc:{}", ep.name), BSC_RPC_WS_TRANSPORT);
@@ -540,7 +547,7 @@ async fn main() -> Result<()> {
     let mut workers = JoinSet::new();
 
     for ep in sol_endpoints {
-        let label = format!("geyser:{}", ep.name);
+        let label = ep.source_label();
         let proxy = proxy.clone();
         let rx = shutdown_rx.clone();
         let t_tx = Some(telemetry_tx.clone());
@@ -779,6 +786,7 @@ fn process_event(
                 name: Some(obs.event.coin.name.clone()),
                 symbol: Some(obs.event.coin.symbol.clone()),
                 okx_send_timestamp_ms: None,
+                pre_exec: obs.event.pre_exec,
             };
 
             if let Some(outcome) = tracker.record(
@@ -797,6 +805,7 @@ fn process_event(
                         symbol = %obs.event.coin.symbol,
                         ix = %obs.event.coin.instruction,
                         slot = obs.event.slot,
+                        pre_exec = obs.event.pre_exec,
                         "first seen"
                     );
                 } else {
@@ -830,6 +839,7 @@ fn process_event(
                 name: Some(obs.event.token.name.clone()),
                 symbol: Some(obs.event.token.symbol.clone()),
                 okx_send_timestamp_ms: None,
+                pre_exec: false,
             };
 
             if let Some(outcome) = tracker.record(
@@ -888,6 +898,7 @@ fn process_event(
                     name: hit.name.clone(),
                     symbol: hit.symbol.clone(),
                     okx_send_timestamp_ms: hit.send_timestamp_ms,
+                    pre_exec: false,
                 };
                 if let Some(outcome) = tracker.record(
                     &msg.source_name,
@@ -943,6 +954,7 @@ fn process_event(
                     name: entry.token.name.clone(),
                     symbol: entry.token.symbol.clone(),
                     okx_send_timestamp_ms: None,
+                    pre_exec: false,
                 };
                 if let Some(outcome) = tracker.record(
                     &entry.source,
@@ -1071,5 +1083,39 @@ mod tests {
         assert_eq!(gmgn.query.chain, "bsc");
         assert!(gmgn.query.launchpad_platforms.iter().any(|p| p == "fourmeme"));
         assert!(gmgn.query.launchpad_platforms.iter().any(|p| p == "flap"));
+    }
+
+    #[test]
+    fn sol_subcommand_parses_shred_flags_alongside_geyser() {
+        let cli = Cli::try_parse_from([
+            "speedtrench",
+            "sol",
+            "--geyser",
+            "helius=https://laserstream-mainnet-tyo.helius-rpc.com:443",
+            "--shred",
+            "local=0.0.0.0:8001?shred_version=50093",
+            "--okx-mode",
+            "none",
+        ])
+        .expect("sol --shred flag should parse");
+
+        let ChainCommand::Sol(args) = cli.command else {
+            panic!("expected Sol subcommand");
+        };
+        let eps = resolve_geyser_endpoints(
+            None,
+            &args.geysers,
+            &args.shreds,
+            None,
+            None,
+            args.effective_endpoint(),
+            args.effective_x_token(),
+            args.commitment,
+        )
+        .unwrap();
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].source_label(), "geyser:helius");
+        assert_eq!(eps[1].source_label(), "shred:local");
+        assert_eq!(eps[1].transport().as_str(), "shred-udp");
     }
 }

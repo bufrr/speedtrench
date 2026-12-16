@@ -32,8 +32,10 @@ RUN touch src/lib.rs src/bin/*.rs \
     && cargo clean -p speedtrench --release \
     && cargo build --release --locked --bins \
     && target/release/speedtrench sol --help | grep -q -- '--geyser' \
+    && target/release/speedtrench sol --help | grep -q -- '--shred' \
     && target/release/speedtrench bsc --help | grep -q -- '--rpc' \
     && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
+    && target/release/pump_geyser_parser --help | grep -q -- '--shred' \
     && target/release/okx_ws_logger --help | grep -q -- '--ws-url' \
     && target/release/gmgn_ws_logger --help | grep -q -- '--chain' \
     && target/release/evm_pending_logger --help | grep -q -- '--launchpad' \

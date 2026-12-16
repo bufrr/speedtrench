@@ -13,6 +13,7 @@ pub mod pending_decoders;
 pub mod proxy;
 pub mod pump;
 pub mod report;
+pub mod shred;
 pub mod stats;
 
 use std::{

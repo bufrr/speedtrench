@@ -33,10 +33,10 @@ const DEFAULT_LOG_PATH: &str = "logs/pump_geyser.jsonl";
 #[derive(Debug, Parser)]
 #[command(
     name = "pump_geyser_parser",
-    about = "Listen to 1..N Yellowstone gRPC Geyser (https://) or Solana RPC WS (wss://) endpoints for Pump.fun create / create_v2 tokens"
+    about = "Listen to 1..N Yellowstone gRPC Geyser (https://), Solana RPC WS (wss://), or raw UDP Shreds (udp://) endpoints for Pump.fun create / create_v2 tokens"
 )]
 struct Cli {
-    /// Single-endpoint fallback URL (supports https:// Yellowstone gRPC or wss:// Solana RPC logsSubscribe)
+    /// Single-endpoint fallback URL (supports https:// Yellowstone gRPC, wss:// Solana RPC logsSubscribe, or udp:// raw Shreds)
     #[arg(
         short,
         long,
@@ -49,9 +49,13 @@ struct Cli {
     #[arg(short = 't', long, env = "GEYSER_X_TOKEN")]
     x_token: Option<String>,
 
-    /// Repeatable endpoint spec: `name=https://host:443[|token]` or `name=wss://host[|token]`
+    /// Repeatable endpoint spec: `name=https://host:443[|token]`, `name=wss://host[|token]`, or `name=udp://host:port`
     #[arg(long = "geyser", value_name = "NAME=URL[|TOKEN]")]
     geysers: Vec<String>,
+
+    /// Repeatable raw Solana UDP shred listener spec: `name=udp://0.0.0.0:8001[?shred_version=N&multicast=IP]` or `name=0.0.0.0:8001`
+    #[arg(long = "shred", value_name = "NAME=UDP_ADDR")]
+    shreds: Vec<String>,
 
     /// Path to multi-endpoint JSON config file (array of endpoint objects)
     #[arg(long, env = "GEYSER_CONFIG")]
@@ -127,6 +131,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+    let env_shreds = std::env::var("SHRED_UDP_ENDPOINTS").ok();
     let config_path = cli.effective_config();
     let proxy = cli.effective_proxy();
     let log_path = cli.effective_log_path();
@@ -134,17 +139,16 @@ async fn main() -> Result<()> {
     let endpoints = resolve_geyser_endpoints(
         config_path.as_deref(),
         &cli.geysers,
+        &cli.shreds,
         env_endpoints.as_deref(),
+        env_shreds.as_deref(),
         cli.effective_endpoint(),
         cli.effective_x_token(),
         cli.commitment,
     )?;
 
     let multi_source = endpoints.len() >= 2;
-    let source_labels: Vec<String> = endpoints
-        .iter()
-        .map(|ep| format!("geyser:{}", ep.name))
-        .collect();
+    let source_labels: Vec<String> = endpoints.iter().map(|ep| ep.source_label()).collect();
 
     let mut log_writer = if cli.no_log_file {
         None
@@ -301,6 +305,7 @@ fn handle_event(
         name: Some(obs.event.coin.name.clone()),
         symbol: Some(obs.event.coin.symbol.clone()),
         okx_send_timestamp_ms: None,
+        pre_exec: obs.event.pre_exec,
     };
 
     if let Some(outcome) = tracker.record(

@@ -341,7 +341,7 @@ footer {{
         let status_class = match s.status.as_str() {
             "connected" => "badge badge-fast",
             "auth-error" | "error" => "badge badge-err",
-            "reconnecting" | "connecting" => "badge badge-slow",
+            "reconnecting" | "connecting" | "listening" => "badge badge-slow",
             _ => "badge badge-muted",
         };
         let rtt_p50_text = s
@@ -437,6 +437,11 @@ footer {{
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "—".to_owned());
             let ix_text = row.instruction.as_deref().unwrap_or("—");
+            let unconfirmed_badge = if row.unconfirmed_only {
+                r#" <span class="badge badge-slow">unconfirmed</span>"#
+            } else {
+                ""
+            };
 
             let _ = writeln!(
                 html,
@@ -446,7 +451,7 @@ footer {{
             <td class="mint-cell">{mint}</td>
             <td><strong>{symbol}</strong>{name_span}</td>
             <td class="num">{slot}</td>
-            <td class="mono">{ix}</td>"#,
+            <td class="mono">{ix}{unconfirmed_badge}</td>"#,
                 idx = idx + 1,
                 first_seen = escape_html(&row.first_seen_at),
                 mint = escape_html(&row.mint),
@@ -458,6 +463,7 @@ footer {{
                 },
                 slot = escape_html(&slot_text),
                 ix = escape_html(ix_text),
+                unconfirmed_badge = unconfirmed_badge,
             );
 
             for src in &summary.sources {
@@ -870,5 +876,32 @@ mod tests {
         assert!(html.contains("401000001"));
         assert!(html.contains("create_v2"));
         assert!(html.contains("OKX sendTimestamp vs Observation"));
+
+        // Verify unconfirmed pre-exec shred-only mint renders an unconfirmed badge
+        let mut pre_tracker = LatencyTracker::new(vec!["shred:local".to_owned()]);
+        pre_tracker.apply_telemetry(SourceTelemetryEvent::Status {
+            source: "shred:local".to_owned(),
+            transport: "shred-udp".to_owned(),
+            status: "listening".to_owned(),
+        });
+        let _ = pre_tracker.record(
+            "shred:local",
+            "MintPreExecOnly",
+            t0,
+            wall0,
+            "2026-12-16T06:00:00.000Z".to_owned(),
+            ObservationMeta {
+                slot: Some(500),
+                instruction: Some("create_v2".to_owned()),
+                symbol: Some("PRE".to_owned()),
+                pre_exec: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let pre_html = render_html_report(&pre_tracker.summarize());
+        assert!(pre_html.contains("shred-udp"));
+        assert!(pre_html.contains("listening"));
+        assert!(pre_html.contains("unconfirmed"));
     }
 }

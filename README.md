@@ -2,9 +2,10 @@
 
 面向多链新币发现的高性能 Rust 延迟基准工具集，主程序按链区分命令（`speedtrench sol` / `speedtrench bsc`），支持：
 
-- **Solana（`speedtrench sol`）多节点并发监听与横向测速（Pump.fun `create` / `create_v2`，混合 Yellowstone gRPC + 免 Token Solana RPC WS）**：
+- **Solana（`speedtrench sol`）多节点并发监听与横向测速（Pump.fun `create` / `create_v2`，混合 Yellowstone gRPC + 免 Token Solana RPC WS + 原始 UDP Shreds）**：
   - `https://` / `http://` 自动走 **Yellowstone gRPC (Geyser)**，完整解析顶层指令、CPI 内部指令（Bundler/Router）及 Solana v0 ALT 账户；
   - `wss://` / `ws://` 自动走 **Solana RPC `logsSubscribe`**（无需额外 `getTransaction`，如 `wss://solana-rpc.publicnode.com` 可免 Token 开箱即用），并每 10 秒发送 WebSocket Ping 统计节点 RTT；
+  - `udp://` 自动走 **原始 UDP Shreds 本地解析（`shred-udp`）**：直接接收 Validator / Turbine / Jito ShredStream 转发的原始 UDP Shred 包，在本地完成 Merkle Shred 解析、Reed-Solomon GF(2⁸) FEC 丢包恢复、SIMD-0504 提前组包（无需等末尾空填充 shred）与 `Vec<Entry>`（Legacy / v0 / v1 交易）解码，在交易执行前提前提取与 Yellowstone 相同的 `mint / name / symbol / uri / signature / slot`（标注 `pre_exec: true`，报告中单独统计仅 shreds 见到的未确认新币数）；
 - **BSC（`speedtrench bsc`）多源 WS 新币测速（Four.meme V2 & Flap Portal）**：
   - 链上通过 `eth_subscribe("logs", ...)`（默认 `wss://bsc-rpc.publicnode.com`，支持多节点 `--rpc` / `--config bsc_rpcs.json`）直接零依赖解码 Four.meme V2 `TokenCreate` 与 Flap Portal `TokenCreated` 事件，并每 10 秒采样 WS Ping RTT；
   - 同一进程共享单调时钟（`std::time::Instant`），与 OKX BSC（`chainIndex: "56"`）、GMGN BSC 实时配对（所有 EVM `0x...` 地址统一归一化为小写），输出最近秩 `Min / P25 / P50 / P75 / P90 / Max / Avg`、胜率与漏报统计。
@@ -20,6 +21,7 @@
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
 | `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 按链区分命令（`sol` / `bsc`）的单时钟多源并发基准测试与 HTML/JSON 报告生成器 |
+| `shred`（库模块） | `src/shred.rs` | 原始 Solana UDP Shreds 监听、Merkle/Legacy 解析、Reed-Solomon FEC 恢复、`Vec<Entry>` 解码与 Pump.fun pre-exec 提取 |
 | `chain` / `bsc`（库模块） | `src/chain.rs`、`src/bsc.rs` | 链标识与地址归一化、BSC RPC WS `eth_subscribe("logs")` 与 Four.meme V2 / Flap Portal ABI 解码 |
 | `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | Solana 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
 | `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器（支持 `--chain sol\|bsc`） |
@@ -53,9 +55,9 @@ cargo build --release
 
 ---
 
-## 1. 配置单个或多个节点 URL（支持 gRPC 与 RPC WS 混排）
+## 1. 配置单个或多个节点 URL（支持 gRPC、RPC WS 与原始 UDP Shreds 混排）
 
-`speedtrench` 与 `pump_geyser_parser` 自动按 URL 协议分发：`https://` / `http://` 走 Yellowstone gRPC，`wss://` / `ws://` 走 Solana RPC `logsSubscribe`。支持 4 种配置方式：
+`speedtrench` 与 `pump_geyser_parser` 自动按 URL 协议分发：`https://` / `http://` 走 Yellowstone gRPC，`wss://` / `ws://` 走 Solana RPC `logsSubscribe`，`udp://` 走原始 UDP Shreds 本地 FEC 组包解析（标签为 `shred:<name>`，transport 为 `shred-udp`）。支持 4 种配置方式：
 
 ### 方式 A：JSON 配置文件（推荐用于固定多节点对比）
 
@@ -91,13 +93,18 @@ export GEYSER_X_TOKEN_PROVIDER_B="YOUR_PROVIDER_B_TOKEN"
     "x_token_env": "GEYSER_X_TOKEN_PROVIDER_B",
     "commitment": "processed",
     "enabled": false
+  },
+  {
+    "name": "local_shred",
+    "endpoint": "udp://0.0.0.0:8001",
+    "enabled": false
   }
 ]
 ```
 
-### 方式 B：命令行可重复 `--geyser` 参数
+### 方式 B：命令行可重复 `--geyser` / `--shred` 参数
 
-格式为 `name=https://host:443`、`name=wss://host`（自动读取 `GEYSER_X_TOKEN_<UPPER_NAME>`）或 `name=url|token`：
+`--geyser` 格式为 `name=https://host:443`、`name=wss://host`、`name=udp://0.0.0.0:8001`（自动读取 `GEYSER_X_TOKEN_<UPPER_NAME>`）或 `name=url|token`；`--shred` 专用于原始 UDP Shreds（省略 `udp://` 时自动补全）：
 
 ```bash
 export GEYSER_X_TOKEN_HELIUS="YOUR_HELIUS_TOKEN"
@@ -105,15 +112,28 @@ export GEYSER_X_TOKEN_HELIUS="YOUR_HELIUS_TOKEN"
 ./target/release/speedtrench sol \
   --geyser publicnode_ws=wss://solana-rpc.publicnode.com \
   --geyser helius=https://your-helius-geyser.example.com:443 \
+  --shred local_shred=udp://0.0.0.0:8001?shred_version=50093 \
   --okx-mode public \
   --duration 60 \
   --html-out logs/report.html
 ```
 
-### 方式 C：环境变量 `GEYSER_ENDPOINTS`
+**UDP Shreds URL 可选查询参数**：
+- `shred_version=<u16>`：仅接收指定集群 shred version 的包（不填则接收任意版本）；
+- `multicast=<ip>&iface=<ipv4_or_idx>`：加入 IPv4/IPv6 组播组（如 DoubleZero / 局域网组播转发）；
+- `recv_buf_kb=<usize>`：设置 UDP `SO_RCVBUF` 大小（默认 `16384` = 16 MiB）。
+
+**Pre-exec（未确认）语义与边界说明**：
+- 原始 UDP Shreds 在交易执行前到达，不含 `TransactionStatusMeta`（无交易成功/失败状态，也不含 CPI 内部指令与链上 ALT 查找表），JSONL 中每条事件会带 `"pre_exec":true`，可用于提前触发 `uri` metadata JSON 预拉取；
+- `mint` 始终是 `create` / `create_v2` 的签名账户（位于静态账户表），可稳定提取 `mint / name / symbol / uri / signature / slot`；对于把 Pump.fun Program ID 放入 ALT 的 v0 交易，还会通过 `accounts[1] == PUMP_MINT_AUTHORITY` 安全回退匹配；
+- 对比报告中 `shred:<name>` 会与 `geyser:*`、`okx:*`、`gmgn:*` 共享同一单调时钟计算提前量，同时对仅被 pre-exec 源见到、未被任何已执行源确认的代币标注 `unconfirmed_only: true`（Markdown 汇总附说明，HTML 报告中带 `unconfirmed` 徽章）；
+- `--proxy` / `SPEEDTRENCH_PROXY`（HTTP CONNECT）仅作用于 TCP/gRPC/WS，不影响本地绑定的 UDP Shreds 端口，两者可同时开启。
+
+### 方式 C：环境变量 `GEYSER_ENDPOINTS` / `SHRED_UDP_ENDPOINTS`
 
 ```bash
 export GEYSER_ENDPOINTS="publicnode_ws=wss://solana-rpc.publicnode.com,provider_b=https://your-geyser-b.example.com:443"
+export SHRED_UDP_ENDPOINTS="local_shred=udp://0.0.0.0:8001"
 export GEYSER_X_TOKEN_PROVIDER_B="YOUR_TOKEN_B"
 
 ./target/release/pump_geyser_parser --duration 60 --html-out logs/geyser_compare.html

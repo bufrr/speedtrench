@@ -24,9 +24,12 @@ pub struct ObservationMeta {
     pub symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub okx_send_timestamp_ms: Option<i64>,
+    /// True when observed pre-execution (e.g. raw UDP shreds) without transaction status meta.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_exec: bool,
 }
 
-/// Runtime telemetry updates emitted by Geyser gRPC, Solana RPC WS, and OKX WS workers.
+/// Runtime telemetry updates emitted by Geyser gRPC, Solana RPC WS, UDP shred, and WS workers.
 #[derive(Debug, Clone)]
 pub enum SourceTelemetryEvent {
     Status {
@@ -36,6 +39,10 @@ pub enum SourceTelemetryEvent {
     },
     RawEvent {
         source: String,
+    },
+    RawEventBatch {
+        source: String,
+        count: usize,
     },
     RttMs {
         source: String,
@@ -82,6 +89,10 @@ pub struct RecordOutcome {
     pub deltas_vs_existing: Vec<LiveDelta>,
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceStats {
     pub source: String,
@@ -90,6 +101,10 @@ pub struct SourceStats {
     pub raw_events: usize,
     pub total_seen: usize,
     pub unique_only: usize,
+    /// Mints observed by this source that were ONLY seen by pre-execution sources (never confirmed
+    /// by any executed source such as Yellowstone gRPC, Solana RPC WS, OKX, or GMGN).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unconfirmed_only: usize,
     pub missed: usize,
     pub coverage_pct: f64,
     pub rtt_samples: usize,
@@ -131,6 +146,8 @@ pub struct TokenSourceArrival {
     pub is_fastest: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub okx_send_timestamp_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pre_exec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +163,10 @@ pub struct TokenArrivalRow {
     pub instruction: Option<String>,
     pub first_seen_at: String,
     pub fastest_source: String,
+    /// True when every observation for this mint came from pre-execution (e.g. raw UDP shreds)
+    /// sources with no confirmed/executed confirmation in the measurement window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed_only: bool,
     pub arrivals: Vec<TokenSourceArrival>,
 }
 
@@ -220,6 +241,13 @@ impl LatencyTracker {
                 self.register_source(&source);
                 let state = self.runtime_state.entry(source).or_default();
                 state.raw_events += 1;
+            }
+            SourceTelemetryEvent::RawEventBatch { source, count } => {
+                if count > 0 {
+                    self.register_source(&source);
+                    let state = self.runtime_state.entry(source).or_default();
+                    state.raw_events += count;
+                }
             }
             SourceTelemetryEvent::RttMs { source, rtt_ms } => {
                 if rtt_ms.is_finite() && rtt_ms >= 0.0 {
@@ -298,11 +326,15 @@ impl LatencyTracker {
             .map(|src| {
                 let mut total_seen = 0usize;
                 let mut unique_only = 0usize;
+                let mut unconfirmed_only = 0usize;
                 for obs_map in self.per_mint.values() {
-                    if obs_map.contains_key(src) {
+                    if let Some(obs) = obs_map.get(src) {
                         total_seen += 1;
                         if obs_map.len() == 1 {
                             unique_only += 1;
+                        }
+                        if obs.meta.pre_exec && obs_map.values().all(|o| o.meta.pre_exec) {
+                            unconfirmed_only += 1;
                         }
                     }
                 }
@@ -341,6 +373,7 @@ impl LatencyTracker {
                     raw_events: state.map(|s| s.raw_events).unwrap_or(total_seen),
                     total_seen,
                     unique_only,
+                    unconfirmed_only,
                     missed,
                     coverage_pct,
                     rtt_samples,
@@ -474,6 +507,7 @@ impl LatencyTracker {
                     }
                 }
 
+                let unconfirmed_only = obs_map.values().all(|o| o.meta.pre_exec);
                 let mut arrivals = Vec::new();
                 for src in &self.sources {
                     if let Some(obs) = obs_map.get(src) {
@@ -485,6 +519,7 @@ impl LatencyTracker {
                             delta_from_first_ms,
                             is_fastest: obs.instant == fastest_obs.instant,
                             okx_send_timestamp_ms: obs.meta.okx_send_timestamp_ms,
+                            pre_exec: obs.meta.pre_exec,
                         });
                     }
                 }
@@ -499,6 +534,7 @@ impl LatencyTracker {
                         instruction,
                         first_seen_at: fastest_obs.wall_utc_rfc3339.clone(),
                         fastest_source: fastest_src.clone(),
+                        unconfirmed_only,
                         arrivals,
                     },
                 ))
@@ -530,6 +566,8 @@ fn default_transport_label(source: &str) -> &'static str {
         "okx-ws"
     } else if source.starts_with("gmgn:") {
         "gmgn-ws"
+    } else if source.starts_with("shred:") {
+        "shred-udp"
     } else if source.starts_with("bsc:") || source.starts_with("rpc:") {
         "bsc-rpc-ws"
     } else {
@@ -649,6 +687,17 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
             s.missed,
             s.coverage_pct,
             rtt_text
+        );
+    }
+
+    let has_pre_exec = summary.sources.iter().any(|s| s.transport == "shred-udp")
+        || summary.tokens.iter().any(|t| t.unconfirmed_only);
+    if has_pre_exec {
+        let unconfirmed_mints = summary.tokens.iter().filter(|t| t.unconfirmed_only).count();
+        let _ = writeln!(
+            out,
+            "\n> Note: `shred-udp` parses raw pre-execution transactions without tx status (`pre_exec: true`). Unconfirmed-only mints (seen only by pre-exec sources): {} / {}.",
+            unconfirmed_mints, summary.total_unique_mints
         );
     }
 
@@ -901,5 +950,119 @@ mod tests {
         let md = format_summary_markdown(&summary);
         assert!(md.contains("solana-rpc-ws"));
         assert!(md.contains("geyser:fast - geyser:pub"));
+    }
+
+    #[test]
+    fn tracker_marks_pre_exec_shred_only_mints_as_unconfirmed() {
+        let mut tracker = LatencyTracker::new(vec![
+            "shred:local".to_owned(),
+            "geyser:helius".to_owned(),
+        ]);
+        tracker.apply_telemetry(SourceTelemetryEvent::Status {
+            source: "shred:local".to_owned(),
+            transport: "shred-udp".to_owned(),
+            status: "connected".to_owned(),
+        });
+        tracker.apply_telemetry(SourceTelemetryEvent::RawEventBatch {
+            source: "shred:local".to_owned(),
+            count: 250,
+        });
+
+        let t0 = Instant::now();
+        let wall0 = 1_734_157_950_000i64;
+
+        // MintConfirmed: seen by shred at t0, confirmed by geyser at t0 + 35ms
+        let _ = tracker.record(
+            "shred:local",
+            "MintConfirmed",
+            t0,
+            wall0,
+            "2026-12-16T06:00:00.000Z".to_owned(),
+            ObservationMeta {
+                slot: Some(500),
+                instruction: Some("create_v2".to_owned()),
+                symbol: Some("CONF".to_owned()),
+                pre_exec: true,
+                ..Default::default()
+            },
+            true,
+        );
+        let _ = tracker.record(
+            "geyser:helius",
+            "MintConfirmed",
+            t0 + Duration::from_millis(35),
+            wall0 + 35,
+            "2026-12-16T06:00:00.035Z".to_owned(),
+            ObservationMeta {
+                slot: Some(500),
+                instruction: Some("create_v2".to_owned()),
+                symbol: Some("CONF".to_owned()),
+                pre_exec: false,
+                ..Default::default()
+            },
+            true,
+        );
+
+        // MintFailedTx: seen ONLY by shred (e.g. failed transaction)
+        let _ = tracker.record(
+            "shred:local",
+            "MintFailedTx",
+            t0 + Duration::from_millis(100),
+            wall0 + 100,
+            "2026-12-16T06:00:00.100Z".to_owned(),
+            ObservationMeta {
+                slot: Some(501),
+                instruction: Some("create".to_owned()),
+                symbol: Some("FAIL".to_owned()),
+                pre_exec: true,
+                ..Default::default()
+            },
+            true,
+        );
+
+        let summary = tracker.summarize();
+        let shred_src = summary
+            .sources
+            .iter()
+            .find(|s| s.source == "shred:local")
+            .unwrap();
+        assert_eq!(shred_src.transport, "shred-udp");
+        assert_eq!(shred_src.raw_events, 250);
+        assert_eq!(shred_src.total_seen, 2);
+        assert_eq!(shred_src.unconfirmed_only, 1);
+
+        let conf_row = summary
+            .tokens
+            .iter()
+            .find(|t| t.mint == "MintConfirmed")
+            .unwrap();
+        assert!(!conf_row.unconfirmed_only);
+        assert!(
+            conf_row
+                .arrivals
+                .iter()
+                .find(|a| a.source == "shred:local")
+                .unwrap()
+                .pre_exec
+        );
+
+        let fail_row = summary
+            .tokens
+            .iter()
+            .find(|t| t.mint == "MintFailedTx")
+            .unwrap();
+        assert!(fail_row.unconfirmed_only);
+
+        let pair = summary
+            .pairwise
+            .iter()
+            .find(|p| p.label == "geyser:helius - shred:local")
+            .unwrap();
+        assert_eq!(pair.n, 1);
+        assert!((pair.p50_ms - 35.0).abs() < 0.01);
+
+        let md = format_summary_markdown(&summary);
+        assert!(md.contains("shred-udp"));
+        assert!(md.contains("Unconfirmed-only mints"));
     }
 }

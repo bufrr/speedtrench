@@ -52,6 +52,7 @@ const WS_DEDUP_CAPACITY: usize = 4096;
 pub enum EndpointTransport {
     YellowstoneGrpc,
     SolanaRpcWs,
+    ShredUdp,
 }
 
 impl EndpointTransport {
@@ -59,6 +60,7 @@ impl EndpointTransport {
         match self {
             Self::YellowstoneGrpc => "yellowstone-grpc",
             Self::SolanaRpcWs => "solana-rpc-ws",
+            Self::ShredUdp => "shred-udp",
         }
     }
 }
@@ -156,14 +158,29 @@ impl fmt::Debug for GeyserEndpointConfig {
 }
 
 impl GeyserEndpointConfig {
-    /// Detect transport automatically from URL scheme (`ws://`/`wss://` => Solana RPC WS,
-    /// `http://`/`https://` => Yellowstone gRPC).
+    /// Detect transport automatically from URL scheme:
+    /// - `ws://` / `wss://` => Solana RPC WS (`logsSubscribe`)
+    /// - `udp://` => Raw Solana UDP Shreds (local FEC + deshred; pre-exec)
+    /// - `http://` / `https://` => Yellowstone gRPC
     pub fn transport(&self) -> EndpointTransport {
         let lower = self.endpoint.trim().to_ascii_lowercase();
         if lower.starts_with("ws://") || lower.starts_with("wss://") {
             EndpointTransport::SolanaRpcWs
+        } else if lower.starts_with("udp://") {
+            EndpointTransport::ShredUdp
         } else {
             EndpointTransport::YellowstoneGrpc
+        }
+    }
+
+    /// Canonical source label used in `LatencyTracker` and reports (`shred:<name>` for raw UDP
+    /// shreds, `geyser:<name>` for Yellowstone gRPC and Solana RPC WS).
+    pub fn source_label(&self) -> String {
+        match self.transport() {
+            EndpointTransport::ShredUdp => format!("shred:{}", self.name),
+            EndpointTransport::YellowstoneGrpc | EndpointTransport::SolanaRpcWs => {
+                format!("geyser:{}", self.name)
+            }
         }
     }
 
@@ -208,15 +225,19 @@ impl GeyserEndpointConfig {
         }
         let parsed = Url::parse(self.endpoint.trim())
             .with_context(|| format!("invalid endpoint URL for '{}'", self.name))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss" | "udp") {
             bail!(
-                "unsupported scheme '{}' for '{}' (expected http://, https://, ws://, or wss://)",
+                "unsupported scheme '{}' for '{}' (expected http://, https://, ws://, wss://, or udp://)",
                 parsed.scheme(),
                 self.name
             );
         }
         if parsed.host_str().is_none() {
             bail!("endpoint '{}' is missing host", self.name);
+        }
+        if parsed.scheme() == "udp" {
+            crate::shred::ShredUdpBindConfig::parse_url(&self.endpoint)
+                .with_context(|| format!("invalid UDP shred config for '{}'", self.name))?;
         }
         Ok(())
     }
@@ -239,17 +260,23 @@ pub fn default_token_env_name(name: &str) -> String {
 
 /// Derive a concise display name from an endpoint URL when no explicit name is given.
 pub fn default_name_for_endpoint(endpoint_url: &str) -> String {
-    if let Ok(parsed) = Url::parse(endpoint_url.trim())
-        && let Some(host) = parsed.host_str()
-    {
-        if host.contains("publicnode") {
-            return if matches!(parsed.scheme(), "ws" | "wss") {
-                "publicnode-ws".to_owned()
-            } else {
-                "publicnode".to_owned()
+    if let Ok(parsed) = Url::parse(endpoint_url.trim()) {
+        if parsed.scheme() == "udp" {
+            return match parsed.port() {
+                Some(port) => format!("shred-udp-{port}"),
+                None => "shred-udp".to_owned(),
             };
         }
-        return host.to_owned();
+        if let Some(host) = parsed.host_str() {
+            if host.contains("publicnode") {
+                return if matches!(parsed.scheme(), "ws" | "wss") {
+                    "publicnode-ws".to_owned()
+                } else {
+                    "publicnode".to_owned()
+                };
+            }
+            return host.to_owned();
+        }
     }
     "primary".to_owned()
 }
@@ -309,6 +336,60 @@ pub fn parse_geyser_spec(
     Ok(cfg)
 }
 
+/// Parse a CLI / env raw UDP shred endpoint spec:
+/// - `name=udp://0.0.0.0:8001[?shred_version=50093&multicast=...]`
+/// - `name=0.0.0.0:8001` (auto-prefixes `udp://`)
+/// - `udp://0.0.0.0:8001` or bare `0.0.0.0:8001`
+pub fn parse_shred_spec(
+    spec: &str,
+    default_commitment: CommitmentArg,
+) -> Result<GeyserEndpointConfig> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("empty --shred specification");
+    }
+
+    let scheme_pos = trimmed.find("://");
+    let eq_pos = trimmed.find('=');
+
+    let (name_opt, raw_addr) = match (eq_pos, scheme_pos) {
+        (Some(eq), Some(scheme)) if eq < scheme => {
+            (Some(trimmed[..eq].trim()), trimmed[eq + 1..].trim())
+        }
+        (Some(eq), None) => (Some(trimmed[..eq].trim()), trimmed[eq + 1..].trim()),
+        _ => (None, trimmed),
+    };
+
+    let endpoint = if raw_addr.contains("://") {
+        raw_addr.to_owned()
+    } else {
+        format!("udp://{raw_addr}")
+    };
+
+    let name = match name_opt {
+        Some(n) => n.to_owned(),
+        None => default_name_for_endpoint(&endpoint),
+    };
+
+    let cfg = GeyserEndpointConfig {
+        name,
+        endpoint,
+        x_token: None,
+        x_token_env: None,
+        commitment: default_commitment,
+        enabled: true,
+    };
+    cfg.validate()?;
+    if cfg.transport() != EndpointTransport::ShredUdp {
+        bail!(
+            "--shred endpoint '{}' must use udp:// scheme (got '{}')",
+            cfg.name,
+            cfg.endpoint
+        );
+    }
+    Ok(cfg)
+}
+
 /// Load a JSON array of [`GeyserEndpointConfig`] from disk, filtering out entries
 /// where `"enabled": false`.
 pub fn load_geyser_config_file(path: &Path) -> Result<Vec<GeyserEndpointConfig>> {
@@ -335,12 +416,16 @@ fn parse_geyser_config_json(raw: &str, label: &str) -> Result<Vec<GeyserEndpoint
     Ok(enabled)
 }
 
-/// Resolve 1..N endpoints from `--config`, repeatable `--geyser`, `GEYSER_ENDPOINTS`,
-/// or the single-endpoint fallback (`GEYSER_ENDPOINT` + `GEYSER_X_TOKEN`).
+/// Resolve 1..N Solana endpoints from `--config`, repeatable `--geyser` / `--shred`,
+/// `GEYSER_ENDPOINTS` / `SHRED_UDP_ENDPOINTS`, or the single-endpoint fallback
+/// (`GEYSER_ENDPOINT` + `GEYSER_X_TOKEN`).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_geyser_endpoints(
     config_path: Option<&Path>,
     cli_geysers: &[String],
+    cli_shreds: &[String],
     env_endpoints: Option<&str>,
+    env_shreds: Option<&str>,
     fallback_endpoint: &str,
     fallback_x_token: Option<&str>,
     default_commitment: CommitmentArg,
@@ -355,6 +440,10 @@ pub fn resolve_geyser_endpoints(
         endpoints.push(parse_geyser_spec(spec, default_commitment)?);
     }
 
+    for spec in cli_shreds {
+        endpoints.push(parse_shred_spec(spec, default_commitment)?);
+    }
+
     if endpoints.is_empty()
         && let Some(raw_list) = env_endpoints.map(str::trim).filter(|s| !s.is_empty())
     {
@@ -362,6 +451,15 @@ pub fn resolve_geyser_endpoints(
             let item = part.trim();
             if !item.is_empty() {
                 endpoints.push(parse_geyser_spec(item, default_commitment)?);
+            }
+        }
+    }
+
+    if let Some(raw_shreds) = env_shreds.map(str::trim).filter(|s| !s.is_empty()) {
+        for part in raw_shreds.split(',') {
+            let item = part.trim();
+            if !item.is_empty() {
+                endpoints.push(parse_shred_spec(item, default_commitment)?);
             }
         }
     }
@@ -385,12 +483,12 @@ pub fn resolve_geyser_endpoints(
         endpoints.push(cfg);
     }
 
-    let mut seen_names = HashSet::with_capacity(endpoints.len());
+    let mut seen_labels = HashSet::with_capacity(endpoints.len());
     for ep in &endpoints {
-        if !seen_names.insert(ep.name.clone()) {
+        if !seen_labels.insert(ep.source_label()) {
             bail!(
-                "duplicate endpoint name '{}' (each endpoint must have a unique name)",
-                ep.name
+                "duplicate endpoint '{}' (each endpoint must have a unique source label)",
+                ep.source_label()
             );
         }
     }
@@ -510,6 +608,7 @@ pub struct ObservedGeyserEvent {
 /// Run a resilient Pump.fun stream for one endpoint, automatically dispatching:
 /// - `https://` / `http://` -> Yellowstone gRPC (`Geyser`)
 /// - `wss://` / `ws://` -> Solana RPC WebSocket (`logsSubscribe`)
+/// - `udp://` -> Raw Solana UDP Shreds (local Reed-Solomon FEC + deshred, pre-exec)
 pub async fn run_geyser_stream(
     config: GeyserEndpointConfig,
     proxy_url: Option<String>,
@@ -534,6 +633,18 @@ pub async fn run_geyser_stream(
         }
         EndpointTransport::SolanaRpcWs => {
             run_solana_rpc_ws_stream(
+                config,
+                proxy_url,
+                source_label,
+                include_source_in_event,
+                tx,
+                telemetry_tx,
+                shutdown,
+            )
+            .await
+        }
+        EndpointTransport::ShredUdp => {
+            crate::shred::run_shred_udp_stream(
                 config,
                 proxy_url,
                 source_label,
@@ -1208,21 +1319,47 @@ mod tests {
     }
 
     #[test]
-    fn resolves_mixed_grpc_and_ws_endpoints_and_rejects_duplicates() {
+    fn resolves_mixed_grpc_ws_and_udp_shred_endpoints_and_rejects_duplicates() {
         let list = resolve_geyser_endpoints(
             None,
             &[],
+            &["local_shred=0.0.0.0:8001?shred_version=50093".to_owned()],
             Some(
                 "pub_ws=wss://solana-rpc.publicnode.com,fast_grpc=https://fast.example.com:443",
             ),
+            Some("udp://127.0.0.1:8002"),
             DEFAULT_GEYSER_ENDPOINT,
             None,
             CommitmentArg::Processed,
         )
         .unwrap();
+        // When cli_shreds is non-empty, env_endpoints is skipped (same precedence as cli_geysers),
+        // while env_shreds appends cleanly.
         assert_eq!(list.len(), 2);
-        assert_eq!(list[0].transport(), EndpointTransport::SolanaRpcWs);
-        assert_eq!(list[1].transport(), EndpointTransport::YellowstoneGrpc);
+        assert_eq!(list[0].name, "local_shred");
+        assert_eq!(list[0].transport(), EndpointTransport::ShredUdp);
+        assert_eq!(list[0].source_label(), "shred:local_shred");
+        assert_eq!(list[1].name, "shred-udp-8002");
+        assert_eq!(list[1].transport(), EndpointTransport::ShredUdp);
+
+        let mixed = resolve_geyser_endpoints(
+            None,
+            &[],
+            &[],
+            Some(
+                "pub_ws=wss://solana-rpc.publicnode.com,fast_grpc=https://fast.example.com:443",
+            ),
+            Some("local=udp://0.0.0.0:8001"),
+            DEFAULT_GEYSER_ENDPOINT,
+            None,
+            CommitmentArg::Processed,
+        )
+        .unwrap();
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0].transport(), EndpointTransport::SolanaRpcWs);
+        assert_eq!(mixed[1].transport(), EndpointTransport::YellowstoneGrpc);
+        assert_eq!(mixed[2].transport(), EndpointTransport::ShredUdp);
+        assert_eq!(mixed[2].source_label(), "shred:local");
 
         let dup = resolve_geyser_endpoints(
             None,
@@ -1230,12 +1367,17 @@ mod tests {
                 "same=wss://a.example.com".to_owned(),
                 "same=https://b.example.com:443".to_owned(),
             ],
+            &[],
+            None,
             None,
             DEFAULT_GEYSER_ENDPOINT,
             None,
             CommitmentArg::Processed,
         );
         assert!(dup.is_err());
+
+        // --shred rejects non-udp schemes
+        assert!(parse_shred_spec("bad=https://example.com:443", CommitmentArg::Processed).is_err());
     }
 
     #[test]
