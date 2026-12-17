@@ -33,6 +33,10 @@ use speedtrench::{
     optional_non_empty_path, optional_non_empty_str,
     proxy::mask_proxy_for_display,
     report::write_html_report,
+    shred_compare::{
+        ShredCompareConfig, format_shred_compare_markdown, resolve_shred_compare_sources,
+        run_shred_compare, write_shred_compare_html, write_shred_compare_json,
+    },
     stats::{
         LatencyTracker, ObservationMeta, SourceTelemetryEvent, format_summary_markdown,
         write_summary_json,
@@ -63,7 +67,7 @@ enum GmgnMode {
 #[derive(Debug, Parser)]
 #[command(
     name = "speedtrench",
-    about = "Unified single-clock new-token latency benchmark separated by chain (`sol` / `bsc`)"
+    about = "Unified single-clock new-token & raw UDP shred latency benchmark (`sol` / `bsc` / `shred`)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -76,6 +80,8 @@ enum ChainCommand {
     Sol(SolArgs),
     /// Benchmark BSC new-token feeds (BSC RPC WS Four.meme & Flap vs OKX / GMGN WS)
     Bsc(BscArgs),
+    /// Compare raw Solana UDP Shred arrival speed & first-seen latency across 2+ local UDP ports
+    Shred(ShredCompareArgs),
 }
 
 #[derive(Debug, Args)]
@@ -148,6 +154,76 @@ struct BscArgs {
 
     #[command(flatten)]
     common: CommonArgs,
+}
+
+#[derive(Debug, Args)]
+struct ShredCompareArgs {
+    /// Repeatable raw Solana UDP shred listener spec: `name=0.0.0.0:8001` or `name=udp://0.0.0.0:8001[?shred_version=N&multicast=IP&recv_buf_kb=16384]`
+    #[arg(long = "shred", value_name = "NAME=UDP_ADDR")]
+    shreds: Vec<String>,
+
+    /// Optional JSON config file containing `udp://` shred endpoints (non-UDP entries are ignored)
+    #[arg(long, env = "SHRED_COMPARE_CONFIG")]
+    config: Option<String>,
+
+    /// Measurement duration in seconds (0 = run until Ctrl+C / SIGTERM)
+    #[arg(long, default_value_t = 60)]
+    duration: u64,
+
+    /// Post-duration grace drain in seconds to capture late arrivals for already-seen shreds/slots
+    #[arg(long, default_value_t = 2)]
+    grace: u64,
+
+    /// Disable per-source background Reed-Solomon FEC deshredding & entry-batch ready latency
+    #[arg(
+        long,
+        env = "SHRED_COMPARE_NO_DESHRED",
+        default_value_t = false,
+        default_missing_value = "true",
+        num_args = 0..=1,
+        value_parser = parse_bool_or_false
+    )]
+    no_deshred: bool,
+
+    /// Periodic live progress log interval in seconds (0 = disable periodic progress logs)
+    #[arg(long, env = "SHRED_COMPARE_PROGRESS_SECS", default_value_t = 5)]
+    progress_secs: u64,
+
+    /// Optional path to export JSON summary
+    #[arg(long)]
+    summary_out: Option<PathBuf>,
+
+    /// Optional path to export self-contained HTML report
+    #[arg(long, env = "SHRED_COMPARE_HTML_OUT")]
+    html_out: Option<String>,
+
+    /// Optional path to append per-slot first-seen comparison JSONL records
+    #[arg(long, env = "SHRED_COMPARE_SLOT_LOG_PATH")]
+    slot_log_path: Option<String>,
+}
+
+fn parse_bool_or_false(raw: &str) -> std::result::Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected true/false/1/0)"
+        )),
+    }
+}
+
+impl ShredCompareArgs {
+    fn effective_config(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.config.as_deref())
+    }
+
+    fn effective_html_out(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.html_out.as_deref())
+    }
+
+    fn effective_slot_log_path(&self) -> Option<PathBuf> {
+        optional_non_empty_path(self.slot_log_path.as_deref())
+    }
 }
 
 #[derive(Debug, Args)]
@@ -434,45 +510,50 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    let (chain, common, sol_endpoints, geyser_log_path, bsc_endpoints, bsc_log_path) =
-        match cli.command {
-            ChainCommand::Sol(args) => {
-                let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
-                let env_shreds = std::env::var("SHRED_UDP_ENDPOINTS").ok();
-                let config_path = args.effective_config();
-                let eps = resolve_geyser_endpoints(
-                    config_path.as_deref(),
-                    &args.geysers,
-                    &args.shreds,
-                    env_endpoints.as_deref(),
-                    env_shreds.as_deref(),
-                    args.effective_endpoint(),
-                    args.effective_x_token(),
-                    args.commitment,
-                )?;
-                let geyser_log = args.effective_geyser_log_path();
-                (
-                    Chain::Sol,
-                    args.common,
-                    eps,
-                    Some(geyser_log),
-                    Vec::new(),
-                    None,
-                )
-            }
-            ChainCommand::Bsc(args) => {
-                let env_endpoints = std::env::var("BSC_RPC_ENDPOINTS").ok();
-                let config_path = args.effective_config();
-                let eps = resolve_bsc_rpc_endpoints(
-                    config_path.as_deref(),
-                    &args.rpcs,
-                    env_endpoints.as_deref(),
-                    args.effective_endpoint(),
-                )?;
-                let bsc_log = args.effective_rpc_log_path();
-                (Chain::Bsc, args.common, Vec::new(), None, eps, Some(bsc_log))
-            }
-        };
+    let command = match cli.command {
+        ChainCommand::Shred(args) => return run_shred_subcommand(args).await,
+        other => other,
+    };
+    let (chain, common, sol_endpoints, geyser_log_path, bsc_endpoints, bsc_log_path) = match command
+    {
+        ChainCommand::Sol(args) => {
+            let env_endpoints = std::env::var("GEYSER_ENDPOINTS").ok();
+            let env_shreds = std::env::var("SHRED_UDP_ENDPOINTS").ok();
+            let config_path = args.effective_config();
+            let eps = resolve_geyser_endpoints(
+                config_path.as_deref(),
+                &args.geysers,
+                &args.shreds,
+                env_endpoints.as_deref(),
+                env_shreds.as_deref(),
+                args.effective_endpoint(),
+                args.effective_x_token(),
+                args.commitment,
+            )?;
+            let geyser_log = args.effective_geyser_log_path();
+            (
+                Chain::Sol,
+                args.common,
+                eps,
+                Some(geyser_log),
+                Vec::new(),
+                None,
+            )
+        }
+        ChainCommand::Bsc(args) => {
+            let env_endpoints = std::env::var("BSC_RPC_ENDPOINTS").ok();
+            let config_path = args.effective_config();
+            let eps = resolve_bsc_rpc_endpoints(
+                config_path.as_deref(),
+                &args.rpcs,
+                env_endpoints.as_deref(),
+                args.effective_endpoint(),
+            )?;
+            let bsc_log = args.effective_rpc_log_path();
+            (Chain::Bsc, args.common, Vec::new(), None, eps, Some(bsc_log))
+        }
+        ChainCommand::Shred(_) => unreachable!("handled above"),
+    };
 
     let proxy = common.effective_proxy();
     let okx_log_path = common.effective_okx_log_path();
@@ -756,6 +837,69 @@ async fn main() -> Result<()> {
     if let Some(path) = common.html_out.as_deref() {
         write_html_report(&summary, path)?;
         info!(path = %path.display(), "wrote HTML report");
+    }
+
+    Ok(())
+}
+
+async fn run_shred_subcommand(args: ShredCompareArgs) -> Result<()> {
+    let config_path = args.effective_config();
+    let compare_env = std::env::var("SHRED_COMPARE_ENDPOINTS").ok();
+    let shred_env = std::env::var("SHRED_UDP_ENDPOINTS").ok();
+    let sources = resolve_shred_compare_sources(
+        config_path.as_deref(),
+        &args.shreds,
+        compare_env.as_deref(),
+        shred_env.as_deref(),
+    )?;
+
+    if sources.len() < 2 {
+        warn!(
+            source_count = sources.len(),
+            "fewer than 2 UDP shred sources configured; pairwise latency tables require at least 2 ports"
+        );
+    }
+
+    let source_list: Vec<String> = sources
+        .iter()
+        .map(|s| format!("{}={}", s.name, s.bind.bind_addr))
+        .collect();
+    info!(
+        sources = %source_list.join(", "),
+        duration_secs = args.duration,
+        grace_secs = args.grace,
+        deshred = !args.no_deshred,
+        "starting speedtrench raw UDP shred speed comparison"
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let cfg = ShredCompareConfig {
+        sources,
+        duration: Duration::from_secs(args.duration),
+        grace: Duration::from_secs(args.grace),
+        deshred: !args.no_deshred,
+        progress_interval: (args.progress_secs > 0)
+            .then(|| Duration::from_secs(args.progress_secs)),
+        slot_log_path: args.effective_slot_log_path(),
+    };
+
+    let summary = run_shred_compare(cfg, shutdown_rx).await?;
+    signal_task.abort();
+
+    println!("\n{}", format_shred_compare_markdown(&summary));
+
+    if let Some(path) = args.summary_out.as_deref() {
+        write_shred_compare_json(&summary, path)?;
+        info!(path = %path.display(), "wrote shred compare JSON summary");
+    }
+    if let Some(path) = args.effective_html_out() {
+        write_shred_compare_html(&summary, &path)?;
+        info!(path = %path.display(), "wrote shred compare HTML report");
     }
 
     Ok(())
@@ -1117,5 +1261,50 @@ mod tests {
         assert_eq!(eps[0].source_label(), "geyser:helius");
         assert_eq!(eps[1].source_label(), "shred:local");
         assert_eq!(eps[1].transport().as_str(), "shred-udp");
+    }
+
+    #[test]
+    fn shred_subcommand_parses_multi_port_compare_flags() {
+        let cli = Cli::try_parse_from([
+            "speedtrench",
+            "shred",
+            "--shred",
+            "a=0.0.0.0:8001",
+            "--shred",
+            "b=udp://0.0.0.0:8002?shred_version=50093",
+            "--duration",
+            "30",
+            "--grace",
+            "2",
+            "--no-deshred",
+            "--progress-secs",
+            "10",
+            "--config",
+            "",
+            "--html-out",
+            "",
+            "--slot-log-path",
+            "",
+        ])
+        .expect("shred subcommand flags should parse");
+
+        let ChainCommand::Shred(args) = cli.command else {
+            panic!("expected Shred subcommand");
+        };
+        assert_eq!(args.duration, 30);
+        assert_eq!(args.grace, 2);
+        assert!(args.no_deshred);
+        assert_eq!(args.progress_secs, 10);
+        assert_eq!(args.effective_config(), None);
+        assert_eq!(args.effective_html_out(), None);
+        assert_eq!(args.effective_slot_log_path(), None);
+
+        let sources = resolve_shred_compare_sources(None, &args.shreds, None, None).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].name, "a");
+        assert_eq!(sources[0].bind.bind_addr.port(), 8001);
+        assert_eq!(sources[1].name, "b");
+        assert_eq!(sources[1].bind.bind_addr.port(), 8002);
+        assert_eq!(sources[1].bind.shred_version, Some(50093));
     }
 }

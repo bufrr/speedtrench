@@ -14,6 +14,7 @@ pub mod proxy;
 pub mod pump;
 pub mod report;
 pub mod shred;
+pub mod shred_compare;
 pub mod stats;
 
 use std::{

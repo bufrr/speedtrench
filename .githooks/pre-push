@@ -45,17 +45,19 @@ echo "[pre-push] 2/3 Building Dockerfile runtime image (${IMAGE_TAG})..."
 "${DOCKER[@]}" build -t "$IMAGE_TAG" .
 
 echo "[pre-push] 3/3 Smoke-testing all runtime binaries inside container..."
-"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --help | grep -q -- '--geyser'
-"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --help | grep -q -- '--shred'
-"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -q -- '--rpc'
-"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -q -- '--gmgn-mode'
-"${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -q -- '--geyser'
-"${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -q -- '--shred'
-"${DOCKER[@]}" run --rm --entrypoint okx_ws_logger "$IMAGE_TAG" --help | grep -q -- '--ws-url'
-"${DOCKER[@]}" run --rm --entrypoint gmgn_ws_logger "$IMAGE_TAG" --help | grep -q -- '--chain'
-"${DOCKER[@]}" run --rm --entrypoint evm_pending_logger "$IMAGE_TAG" --help | grep -q -- '--launchpad'
-"${DOCKER[@]}" run --rm --entrypoint evm_logs_logger "$IMAGE_TAG" --help | grep -q -- '--launchpad'
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --help | grep -F -- '--geyser' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --help | grep -F -- '--shred' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -F -- '--rpc' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" bsc --help | grep -F -- '--gmgn-mode' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" shred --help | grep -F -- '--shred' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -F -- '--geyser' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint pump_geyser_parser "$IMAGE_TAG" --help | grep -F -- '--shred' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint okx_ws_logger "$IMAGE_TAG" --help | grep -F -- '--ws-url' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint gmgn_ws_logger "$IMAGE_TAG" --help | grep -F -- '--chain' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint evm_pending_logger "$IMAGE_TAG" --help | grep -F -- '--launchpad' >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint evm_logs_logger "$IMAGE_TAG" --help | grep -F -- '--launchpad' >/dev/null
 "${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" sol --shred smoke=127.0.0.1:0 --okx-mode none --duration 1 --grace 0 --no-log-files >/dev/null
+"${DOCKER[@]}" run --rm --entrypoint speedtrench "$IMAGE_TAG" shred --shred a=127.0.0.1:0 --shred b=127.0.0.1:0 --duration 1 --grace 0 >/dev/null
 
 if [[ "${SPEEDTRENCH_PRE_PUSH_LIVE:-0}" == "1" ]]; then
   echo "[pre-push] Running optional live GMGN container check (8s)..."

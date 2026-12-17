@@ -34,6 +34,7 @@ RUN touch src/lib.rs src/bin/*.rs \
     && target/release/speedtrench sol --help | grep -q -- '--geyser' \
     && target/release/speedtrench sol --help | grep -q -- '--shred' \
     && target/release/speedtrench bsc --help | grep -q -- '--rpc' \
+    && target/release/speedtrench shred --help | grep -q -- '--shred' \
     && target/release/pump_geyser_parser --help | grep -q -- '--geyser' \
     && target/release/pump_geyser_parser --help | grep -q -- '--shred' \
     && target/release/okx_ws_logger --help | grep -q -- '--ws-url' \
@@ -70,9 +71,10 @@ COPY okx_subscribe.json okx_subscribe_public.json geysers.example.json bsc_rpcs.
 
 RUN mkdir -p /app/logs
 
-# Optional default port for raw Solana UDP shreds ingestion (`--shred` / `udp://0.0.0.0:8001`).
+# Optional default ports for raw Solana UDP shreds ingestion (`speedtrench sol --shred`)
+# and 2-port head-to-head shred comparison (`speedtrench shred`, e.g. 8001 vs 8002).
 # For high-PPS live shreds or multicast, prefer `--network host` over bridged UDP NAT.
-EXPOSE 8001/udp
+EXPOSE 8001/udp 8002/udp
 
 ENTRYPOINT ["speedtrench"]
 CMD ["--help"]

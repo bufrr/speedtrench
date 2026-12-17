@@ -316,6 +316,137 @@ pub enum ParsedShred {
     Code(ParsedCodingShred),
 }
 
+/// Lightweight, zero-allocation header summary extracted from a raw UDP shred datagram.
+///
+/// Designed for hot-path UDP arrival benchmarking where every packet is timestamped on a
+/// monotonic clock before any heap allocation or Reed-Solomon decoding occurs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShredHeaderInfo {
+    pub slot: u64,
+    pub index: u32,
+    pub version: u16,
+    pub fec_set_index: u32,
+    pub is_code: bool,
+    pub data_complete: bool,
+    pub last_in_slot: bool,
+}
+
+/// Zero-allocation header parser with the exact same validity checks as [`parse_shred_packet`].
+///
+/// Returns `None` for non-shred UDP packets (e.g. Jito `TraceShred` beacons, legacy coding
+/// shreds, or truncated/malformed datagrams).
+pub fn parse_shred_header(packet: &[u8]) -> Option<ShredHeaderInfo> {
+    if packet.len() < SIZE_OF_DATA_SHRED_HEADERS {
+        return None;
+    }
+
+    let variant = ShredVariant::from_byte(packet[64])?;
+    let slot = u64::from_le_bytes(packet[65..73].try_into().ok()?);
+    let index = u32::from_le_bytes(packet[73..77].try_into().ok()?);
+    let version = u16::from_le_bytes(packet[77..79].try_into().ok()?);
+    let fec_set_index = u32::from_le_bytes(packet[79..83].try_into().ok()?);
+
+    match variant {
+        ShredVariant::MerkleData {
+            proof_size,
+            chained,
+            resigned,
+        } => {
+            if packet.len() < SIZE_OF_MERKLE_DATA_PAYLOAD {
+                return None;
+            }
+            if index < fec_set_index || (index as usize) >= MAX_DATA_SHREDS_PER_SLOT {
+                return None;
+            }
+            if ((index - fec_set_index) as usize) >= MAX_SHREDS_PER_FEC_SET {
+                return None;
+            }
+            let merkle = MerkleParams {
+                proof_size,
+                chained,
+                resigned,
+            };
+            let end_of_body = SIZE_OF_MERKLE_DATA_PAYLOAD.checked_sub(merkle.trailer_size())?;
+            if end_of_body < SIZE_OF_DATA_SHRED_HEADERS {
+                return None;
+            }
+            let flags = packet[85];
+            let size = u16::from_le_bytes(packet[86..88].try_into().ok()?) as usize;
+            if size < SIZE_OF_DATA_SHRED_HEADERS || size > end_of_body {
+                return None;
+            }
+            Some(ShredHeaderInfo {
+                slot,
+                index,
+                version,
+                fec_set_index,
+                is_code: false,
+                data_complete: (flags & DATA_COMPLETE_SHRED_FLAG) != 0,
+                last_in_slot: (flags & LAST_SHRED_IN_SLOT_FLAG) == LAST_SHRED_IN_SLOT_FLAG,
+            })
+        }
+        ShredVariant::LegacyData => {
+            if index < fec_set_index || (index as usize) >= MAX_DATA_SHREDS_PER_SLOT {
+                return None;
+            }
+            let max_len = packet.len().min(SIZE_OF_MERKLE_CODE_PAYLOAD);
+            let flags = packet[85];
+            let size = u16::from_le_bytes(packet[86..88].try_into().ok()?) as usize;
+            if size < SIZE_OF_DATA_SHRED_HEADERS || size > max_len {
+                return None;
+            }
+            Some(ShredHeaderInfo {
+                slot,
+                index,
+                version,
+                fec_set_index,
+                is_code: false,
+                data_complete: (flags & DATA_COMPLETE_SHRED_FLAG) != 0,
+                last_in_slot: (flags & LAST_SHRED_IN_SLOT_FLAG) == LAST_SHRED_IN_SLOT_FLAG,
+            })
+        }
+        ShredVariant::MerkleCode {
+            proof_size,
+            chained,
+            resigned,
+        } => {
+            if packet.len() < SIZE_OF_MERKLE_CODE_PAYLOAD {
+                return None;
+            }
+            let merkle = MerkleParams {
+                proof_size,
+                chained,
+                resigned,
+            };
+            let end_of_body = SIZE_OF_MERKLE_CODE_PAYLOAD.checked_sub(merkle.trailer_size())?;
+            if end_of_body < SIZE_OF_CODE_SHRED_HEADERS {
+                return None;
+            }
+            let num_data_shreds = u16::from_le_bytes(packet[83..85].try_into().ok()?);
+            let num_coding_shreds = u16::from_le_bytes(packet[85..87].try_into().ok()?);
+            let position = u16::from_le_bytes(packet[87..89].try_into().ok()?);
+            if num_data_shreds == 0
+                || num_coding_shreds == 0
+                || position >= num_coding_shreds
+                || usize::from(num_data_shreds) + usize::from(num_coding_shreds)
+                    > MAX_SHREDS_PER_FEC_SET
+            {
+                return None;
+            }
+            Some(ShredHeaderInfo {
+                slot,
+                index,
+                version,
+                fec_set_index,
+                is_code: true,
+                data_complete: false,
+                last_in_slot: false,
+            })
+        }
+        ShredVariant::LegacyCode => None,
+    }
+}
+
 /// Parse a single raw UDP datagram into a Solana data or coding shred.
 ///
 /// Handles both standard MTU shreds (1203B Merkle data / 1228B Merkle code) and packets carrying
@@ -1254,8 +1385,14 @@ impl<'a> ByteCursor<'a> {
     }
 }
 
-/// Bind a tuned non-blocking UDP socket (SO_REUSEADDR, enlarged SO_RCVBUF, optional multicast).
-pub fn bind_shred_udp_socket(cfg: &ShredUdpBindConfig) -> Result<(UdpSocket, usize)> {
+/// Bind a tuned standard library UDP socket (SO_REUSEADDR, enlarged SO_RCVBUF, optional multicast).
+///
+/// Set `nonblocking = false` when using a dedicated blocking OS thread (`std::thread`) for
+/// sub-microsecond arrival timestamping, or `nonblocking = true` for Tokio async sockets.
+pub fn bind_shred_std_udp_socket(
+    cfg: &ShredUdpBindConfig,
+    nonblocking: bool,
+) -> Result<(std::net::UdpSocket, usize)> {
     let domain = if cfg.bind_addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -1272,8 +1409,8 @@ pub fn bind_shred_udp_socket(cfg: &ShredUdpBindConfig) -> Result<(UdpSocket, usi
         );
     }
     let actual_buf = sock.recv_buffer_size().unwrap_or(0);
-    sock.set_nonblocking(true)
-        .context("failed to set UDP shred socket nonblocking")?;
+    sock.set_nonblocking(nonblocking)
+        .context("failed to configure UDP shred socket nonblocking mode")?;
     sock.bind(&cfg.bind_addr.into())
         .with_context(|| format!("failed to bind UDP shred socket on {}", cfg.bind_addr))?;
 
@@ -1301,6 +1438,12 @@ pub fn bind_shred_udp_socket(cfg: &ShredUdpBindConfig) -> Result<(UdpSocket, usi
     }
 
     let std_udp: std::net::UdpSocket = sock.into();
+    Ok((std_udp, actual_buf))
+}
+
+/// Bind a tuned non-blocking Tokio UDP socket (SO_REUSEADDR, enlarged SO_RCVBUF, optional multicast).
+pub fn bind_shred_udp_socket(cfg: &ShredUdpBindConfig) -> Result<(UdpSocket, usize)> {
+    let (std_udp, actual_buf) = bind_shred_std_udp_socket(cfg, true)?;
     let tokio_udp =
         UdpSocket::from_std(std_udp).context("failed to convert UDP shred socket to tokio")?;
     Ok((tokio_udp, actual_buf))
@@ -1645,7 +1788,7 @@ impl<K: Eq + std::hash::Hash + Clone> RingDedup<K> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pump::{
         CREATE_DISCRIMINATOR, CREATE_V2_DISCRIMINATOR, CreateKind, PUMP_MINT_AUTHORITY,
@@ -1683,7 +1826,7 @@ mod tests {
         out
     }
 
-    fn encode_legacy_tx(
+    pub(crate) fn encode_legacy_tx(
         sig: [u8; 64],
         keys: &[[u8; 32]],
         ixs: &[(u8, &[u8], &[u8])],
@@ -1774,7 +1917,7 @@ mod tests {
         out
     }
 
-    fn encode_entries_bincode(entries: &[Vec<Vec<u8>>]) -> Vec<u8> {
+    pub(crate) fn encode_entries_bincode(entries: &[Vec<Vec<u8>>]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
         for (idx, txs) in entries.iter().enumerate() {
@@ -1791,7 +1934,7 @@ mod tests {
     /// Build a complete Merkle FEC set (data + Reed-Solomon parity coding shreds) matching Agave's
     /// exact wire format (`0x96`/`0x66` or `0xb6`/`0x76` or `0x86`/`0x46`).
     #[allow(clippy::too_many_arguments)]
-    fn build_merkle_fec_set(
+    pub(crate) fn build_merkle_fec_set(
         slot: u64,
         version: u16,
         fec_set_index: u32,
@@ -2279,5 +2422,71 @@ mod tests {
         }
         assert!(saw_connected);
         assert_eq!(raw_total, 5);
+    }
+
+    #[test]
+    fn parse_shred_header_matches_parse_shred_packet_across_variants() {
+        let merkle = MerkleParams {
+            proof_size: 6,
+            chained: true,
+            resigned: false,
+        };
+        let payload = encode_entries_bincode(&[vec![vec![1u8; 64]]]);
+        let (data_pkts, code_pkts) =
+            build_merkle_fec_set(460_000_123, 50093, 32, merkle, 4, 4, &payload, true);
+
+        for pkt in &data_pkts {
+            let full = parse_shred_packet(pkt).expect("valid merkle data shred");
+            let hdr = parse_shred_header(pkt).expect("valid merkle data header");
+            let ParsedShred::Data(d) = full else {
+                panic!("expected Data shred");
+            };
+            assert_eq!(hdr.slot, d.common.slot);
+            assert_eq!(hdr.index, d.common.index);
+            assert_eq!(hdr.version, d.common.version);
+            assert_eq!(hdr.fec_set_index, d.common.fec_set_index);
+            assert!(!hdr.is_code);
+            assert_eq!(hdr.data_complete, d.data_complete);
+            assert_eq!(hdr.last_in_slot, d.last_in_slot);
+        }
+
+        for pkt in &code_pkts {
+            let full = parse_shred_packet(pkt).expect("valid merkle code shred");
+            let hdr = parse_shred_header(pkt).expect("valid merkle code header");
+            let ParsedShred::Code(c) = full else {
+                panic!("expected Code shred");
+            };
+            assert_eq!(hdr.slot, c.common.slot);
+            assert_eq!(hdr.index, c.common.index);
+            assert_eq!(hdr.version, c.common.version);
+            assert_eq!(hdr.fec_set_index, c.common.fec_set_index);
+            assert!(hdr.is_code);
+            assert!(!hdr.data_complete);
+            assert!(!hdr.last_in_slot);
+        }
+
+        // Legacy data shred
+        let mut legacy = vec![0u8; 160];
+        legacy[64] = 0xa5;
+        legacy[65..73].copy_from_slice(&460_000_124u64.to_le_bytes());
+        legacy[73..77].copy_from_slice(&5u32.to_le_bytes());
+        legacy[77..79].copy_from_slice(&50093u16.to_le_bytes());
+        legacy[79..83].copy_from_slice(&0u32.to_le_bytes());
+        legacy[85] = DATA_COMPLETE_SHRED_FLAG;
+        legacy[86..88].copy_from_slice(&120u16.to_le_bytes());
+        assert!(parse_shred_packet(&legacy).is_some());
+        let lhdr = parse_shred_header(&legacy).expect("valid legacy data header");
+        assert_eq!(lhdr.slot, 460_000_124);
+        assert_eq!(lhdr.index, 5);
+        assert!(!lhdr.is_code);
+        assert!(lhdr.data_complete);
+        assert!(!lhdr.last_in_slot);
+
+        // Malformed / too short / legacy coding shred must return None in both
+        assert!(parse_shred_header(&[0u8; 32]).is_none());
+        let mut legacy_code = vec![0u8; 1228];
+        legacy_code[64] = 0x5a;
+        assert!(parse_shred_packet(&legacy_code).is_none());
+        assert!(parse_shred_header(&legacy_code).is_none());
     }
 }

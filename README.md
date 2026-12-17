@@ -1,6 +1,6 @@
 # speedtrench
 
-面向多链新币发现的高性能 Rust 延迟基准工具集，主程序按链区分命令（`speedtrench sol` / `speedtrench bsc`），支持：
+面向多链新币发现的高性能 Rust 延迟基准工具集，主程序按场景区分命令（`speedtrench sol` / `speedtrench bsc` / `speedtrench shred`），支持：
 
 - **Solana（`speedtrench sol`）多节点并发监听与横向测速（Pump.fun `create` / `create_v2`，混合 Yellowstone gRPC + 免 Token Solana RPC WS + 原始 UDP Shreds）**：
   - `https://` / `http://` 自动走 **Yellowstone gRPC (Geyser)**，完整解析顶层指令、CPI 内部指令（Bundler/Router）及 Solana v0 ALT 账户；
@@ -9,6 +9,9 @@
 - **BSC（`speedtrench bsc`）多源 WS 新币测速（Four.meme V2 & Flap Portal）**：
   - 链上通过 `eth_subscribe("logs", ...)`（默认 `wss://bsc-rpc.publicnode.com`，支持多节点 `--rpc` / `--config bsc_rpcs.json`）直接零依赖解码 Four.meme V2 `TokenCreate` 与 Flap Portal `TokenCreated` 事件，并每 10 秒采样 WS Ping RTT；
   - 同一进程共享单调时钟（`std::time::Instant`），与 OKX BSC（`chainIndex: "56"`）、GMGN BSC 实时配对（所有 EVM `0x...` 地址统一归一化为小写），输出最近秩 `Min / P25 / P50 / P75 / P90 / Max / Avg`、胜率与漏报统计。
+- **多端口原始 Solana UDP Shred 速度与 First-Seen 对比（`speedtrench shred`）**：
+  - 同时监听 2 个或多个本地 UDP 端口（如 `--shred a=0.0.0.0:8001 --shred b=0.0.0.0:8002`），每个端口独占一条 OS 接收线程，在 `recv()` 返回后第一时间打单调时钟时间戳（`std::time::Instant`）并用零分配头部解析器按 `(slot, is_code, index)` 精确匹配；
+  - 输出 **Per-Shred First-Seen**（全部 / 仅 Data / 仅 Coding）、**Per-Slot First-Seen**（每个 Slot 首个到达 shred）与 **Deshredded Entry-Batch Ready**（各端口独立后台线程执行 Reed-Solomon FEC 恢复与组包，不阻塞收包打点）的 `Min / P10 / P25 / P50 / P75 / P90 / P95 / P99 / Max / Avg`（0.01ms 精度）及胜率、重复包、丢包/覆盖率与 FEC 恢复统计。
 - **OKX WebSocket 新币推送记录与对比**：同时支持 `dex-market-memepump-new-token`（`ipublic`，支持 Solana `501` 与 BSC `56`）与 `dex-market-meme-token-private`（`iprivate`），内置 25 秒 `ping`/`pong` 心跳与 RTT 采样。
 - **GMGN 战壕 WebSocket 新币订阅**：支持 `wss://ws.gmgn.ai/trs_ws`（`trenches_delta` / `trs_delta`），先拉取 `trenches_rank` 快照拿到 `filter_id`、`version` 与初始代币，再按 `new_creation` 实时增量订阅并输出去重后的新币信息。
 - **实时测速 + 自包含 CSP 安全 HTML 报告**：一键输出 `OKX/GMGN − 各节点`、`OKX sendTimestamp − 各节点` 与 `节点 B − 节点 A` 延迟矩阵，支持导出 JSON 摘要与零外部 CDN、零 `<script>`、零 `on*=` 的离线静态 HTML 报告（内联 CSS + 内联 SVG 水平条形图 + 节点状态/RTT/覆盖率表 + 逐代币到达时间矩阵），且自动将代理 IP 掩码为 `/24`（不暴露凭据与端口）。
@@ -20,8 +23,9 @@
 
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
-| `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 按链区分命令（`sol` / `bsc`）的单时钟多源并发基准测试与 HTML/JSON 报告生成器 |
-| `shred`（库模块） | `src/shred.rs` | 原始 Solana UDP Shreds 监听、Merkle/Legacy 解析、Reed-Solomon FEC 恢复、`Vec<Entry>` 解码与 Pump.fun pre-exec 提取 |
+| `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 按链/场景区分命令（`sol` / `bsc` / `shred`）的单时钟多源并发基准测试与 HTML/JSON 报告生成器 |
+| `shred`（库模块） | `src/shred.rs` | 原始 Solana UDP Shreds 监听、零分配头部解析、Merkle/Legacy 解析、Reed-Solomon FEC 恢复、`Vec<Entry>` 解码与 Pump.fun pre-exec 提取 |
+| `shred_compare`（库模块） | `src/shred_compare.rs` | 多端口原始 UDP Shreds 速度与 First-Seen 对比引擎、滑动窗口统计、Markdown/JSON 与 CSP 安全 HTML 报告 |
 | `chain` / `bsc`（库模块） | `src/chain.rs`、`src/bsc.rs` | 链标识与地址归一化、BSC RPC WS `eth_subscribe("logs")` 与 Four.meme V2 / Flap Portal ABI 解码 |
 | `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | Solana 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
 | `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器（支持 `--chain sol\|bsc`） |
@@ -242,6 +246,33 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
   --duration 60 \
   --html-out logs/bsc_report.html
 ```
+
+### 多端口原始 UDP Shred 速度与 First-Seen 对比（`speedtrench shred`）
+
+把两路或多路 Solana Shred 流转发到本机的不同 UDP 端口后，可直接对比每颗 Shred 的 First-Seen 胜率、微秒级延迟分布、每个 Slot 的首次到达时间，以及考虑丢包与本地 Reed-Solomon FEC 恢复后的完整 Entry 组包就绪时间：
+
+```bash
+# 对比两个本地 UDP 端口（默认开启后台独立 FEC 组包对比，每 5 秒打印一次实时进度）
+./target/release/speedtrench shred \
+  --shred a=0.0.0.0:8001 \
+  --shred b=0.0.0.0:8002 \
+  --duration 60 \
+  --grace 2 \
+  --summary-out logs/shred_compare.json \
+  --html-out logs/shred_compare.html
+
+# 按 shred_version 过滤，或关闭后台 FEC 组包只测纯 UDP 收包速度（--no-deshred）
+./target/release/speedtrench shred \
+  --shred jito=udp://0.0.0.0:8001?shred_version=50093 \
+  --shred self_node=udp://0.0.0.0:8002?shred_version=50093 \
+  --duration 60 \
+  --slot-log-path logs/shred_slots.jsonl
+```
+
+指标口径说明：
+- **单调时钟 + 零干扰打点**：每个端口运行独立 OS 接收线程，在 `recv()` 返回后立即记录 `Instant::now()`，再调用零分配 `parse_shred_header` 解析；若开启 FEC 组包对比（默认开启），数据包会通过有界通道异步交给各端口独立的后台 `ShredReassembler` 线程，绝不阻塞主收包线程打点；
+- **唯一键与去重**：按 `(slot, is_code, index)` 区分 Data Shred 与 Coding Shred，同源重复到达只取首次到达时间并计入 `Dup`；
+- **符号约定**：所有成对表均为 `B - A`（单位 ms，保留 2 位小数），**正值（`+`）表示 A 更快，负值（`-`）表示 B 更快**。
 
 ### 纯多节点 Geyser/RPC-WS 对比并导出 HTML 报告
 
@@ -525,6 +556,10 @@ docker compose up -d
 # 注意：使用 `run --rm` 或显式指定服务名 `up speedtrench_shred`，避免同时拉起默认 `speedtrench`
 SHRED_UDP_ENDPOINTS=local_shred=udp://0.0.0.0:8001 \
   docker compose --profile shred run --rm speedtrench_shred
+
+# 多端口原始 UDP Shred 速度与 First-Seen 对比（Port A vs Port B，host 网络免 UDP NAT）
+SHRED_COMPARE_ENDPOINTS=a=0.0.0.0:8001,b=0.0.0.0:8002 \
+  docker compose --profile shred-compare run --rm speedtrench_shred_compare
 
 # BSC 三方对比（专用服务运行 `speedtrench bsc`：PublicNode BSC WS vs OKX vs GMGN）
 docker compose --profile bsc run --rm speedtrench_bsc

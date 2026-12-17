@@ -11,6 +11,10 @@ services:
   #   SHRED_UDP_ENDPOINTS=local_shred=udp://0.0.0.0:8001 \
   #     docker compose --profile shred run --rm speedtrench_shred
   #
+  # Raw UDP Shreds multi-port head-to-head speed comparison (Port A vs Port B):
+  #   SHRED_COMPARE_ENDPOINTS=a=0.0.0.0:8001,b=0.0.0.0:8002 \
+  #     docker compose --profile shred-compare run --rm speedtrench_shred_compare
+  #
   # BSC 3-way quickstart (PublicNode BSC WS vs OKX vs GMGN):
   #   docker compose --profile bsc run --rm speedtrench_bsc
   #
@@ -98,6 +102,42 @@ services:
       - /app/logs/shred_gmgn_ws.jsonl
       - --summary-out
       - /app/logs/shred_summary.json
+
+  # ----------------------------------------------------------------------------
+  # Multi-port raw UDP Shred head-to-head speed & first-seen comparison (host network)
+  # Send shreds from two sources to two UDP ports and compare per-shred / per-slot /
+  # deshredded entry-batch latency on a shared monotonic clock.
+  # Start ONLY this service with:
+  #   SHRED_COMPARE_ENDPOINTS=a=0.0.0.0:8001,b=0.0.0.0:8002 \
+  #     docker compose --profile shred-compare run --rm speedtrench_shred_compare
+  # ----------------------------------------------------------------------------
+  speedtrench_shred_compare:
+    build: .
+    image: speedtrench:latest
+    profiles: ["shred-compare"]
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      - RUST_LOG=${RUST_LOG:-info}
+      - SHRED_COMPARE_CONFIG=${SHRED_COMPARE_CONFIG:-}
+      - SHRED_COMPARE_ENDPOINTS=${SHRED_COMPARE_ENDPOINTS:-a=udp://0.0.0.0:8001,b=udp://0.0.0.0:8002}
+      - SHRED_COMPARE_NO_DESHRED=${SHRED_COMPARE_NO_DESHRED:-false}
+      - SHRED_COMPARE_PROGRESS_SECS=${SHRED_COMPARE_PROGRESS_SECS:-5}
+      - SHRED_COMPARE_HTML_OUT=${SHRED_COMPARE_HTML_OUT:-}
+      - SHRED_COMPARE_SLOT_LOG_PATH=${SHRED_COMPARE_SLOT_LOG_PATH:-}
+    volumes:
+      - ./logs:/app/logs
+      # Uncomment when loading UDP shred endpoints from geysers.json (SHRED_COMPARE_CONFIG=geysers.json):
+      # - ./geysers.json:/app/geysers.json:ro
+    command:
+      - shred
+      - --duration
+      - ${DURATION:-60}
+      - --grace
+      - ${SHRED_COMPARE_GRACE:-2}
+      - --summary-out
+      - /app/logs/shred_compare.json
 
   # ----------------------------------------------------------------------------
   # Dedicated BSC 3-way benchmark (BSC RPC WS vs OKX vs GMGN)
