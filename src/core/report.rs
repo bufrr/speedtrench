@@ -2,7 +2,7 @@ use std::{fmt::Write as _, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::stats::{BenchmarkSummary, PairwiseStats, SourceStats};
+use crate::core::stats::{BenchmarkSummary, PairwiseStats, SourceStats};
 
 /// Escape HTML special characters so untrusted on-chain token metadata and labels
 /// can never inject markup or script elements.
@@ -776,7 +776,7 @@ pub fn write_html_report(summary: &BenchmarkSummary, path: &Path) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
+    use crate::core::{
         proxy::mask_proxy_for_display,
         stats::{LatencyTracker, ObservationMeta, SourceTelemetryEvent},
     };

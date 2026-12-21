@@ -2,14 +2,14 @@
 //!
 //! To add another launchpad: implement `LogLaunchpadDecoder` in its module and
 //! register the id/constructor here. The subscription, reconnect, filter and
-//! output pipeline in `evm_logs` stays unchanged.
+//! output pipeline in [`crate::bsc::logs`] stays unchanged.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::{evm_logs::LogLaunchpadDecoder, fourmeme::FourMemeLogDecoder};
+use crate::bsc::{launchpads::fourmeme::FourMemeLogDecoder, logs::LogLaunchpadDecoder};
 
 /// Launchpad ids currently compiled into the binary.
 pub const BUILTIN_LAUNCHPADS: &[&str] = &["fourmeme"];

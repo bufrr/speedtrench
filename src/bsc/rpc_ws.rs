@@ -21,7 +21,7 @@ use tokio_tungstenite::{
 use tracing::{debug, error, info, warn};
 use url::Url;
 
-use crate::{
+use crate::core::{
     chain::normalize_evm_address, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
     stats::SourceTelemetryEvent,
 };

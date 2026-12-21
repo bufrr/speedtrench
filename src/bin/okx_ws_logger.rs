@@ -11,14 +11,15 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
-    JsonlWriter,
-    chain::{Chain, parse_chain_or_default},
-    non_empty_or,
-    okx::{
+    core::{
+        JsonlWriter,
+        chain::{Chain, parse_chain_or_default},
+        non_empty_or, optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
+    },
+    feeds::okx::{
         OKX_PRIVATE_WS_URL, OKX_PUBLIC_WS_URL, OkxWsLogEntry, OkxWsMessage,
         build_public_subscribe_json, run_okx_ws_stream,
     },
-    optional_non_empty_path, optional_non_empty_str, wait_for_shutdown_signal,
 };
 
 const WS_URL: &str = OKX_PRIVATE_WS_URL;

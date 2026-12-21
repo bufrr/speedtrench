@@ -21,7 +21,7 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 use wreq_util::Emulation;
 
-use crate::{
+use crate::core::{
     init_crypto_provider, now_utc, proxy::connect_via_http_proxy, stats::SourceTelemetryEvent,
 };
 

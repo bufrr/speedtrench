@@ -3,16 +3,16 @@
 //! [`FourMemeDecoder`] parses direct `TokenManager2.createToken(bytes, bytes)`
 //! calls, derives the token address from four.meme's CREATE2 factory
 //! configuration, and maps the result into the generic
-//! [`crate::evm_pending::PendingNewTokenEvent`] shape.
+//! [`crate::bsc::pending::PendingNewTokenEvent`] shape.
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tiny_keccak::{Hasher, Keccak};
 
-use crate::{
-    evm_pending::PendingLaunchpadDecoder,
-    evm_token::{DecodedNewToken, NewTokenInfo},
-    fourmeme::TOKEN_MANAGER2_ADDRESS,
+use crate::bsc::{
+    launchpads::fourmeme::TOKEN_MANAGER2_ADDRESS,
+    pending::PendingLaunchpadDecoder,
+    token::{DecodedNewToken, NewTokenInfo},
 };
 
 /// `createToken(bytes,bytes)` selector.

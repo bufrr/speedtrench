@@ -33,13 +33,14 @@ use yellowstone_grpc_proto::prelude::{
 };
 
 use crate::{
-    init_crypto_provider, now_utc,
-    proxy::connect_via_http_proxy,
-    pump::{
+    core::{
+        init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+        stats::SourceTelemetryEvent,
+    },
+    sol::pump::{
         CoinEvent, PUMP_MINT_AUTHORITY_STR, PUMP_PROGRAM_ID_STR, parse_logs_notification_frame,
         parse_transaction_update,
     },
-    stats::SourceTelemetryEvent,
 };
 
 pub const DEFAULT_GEYSER_ENDPOINT: &str = "https://solana-yellowstone-grpc.publicnode.com:443";
@@ -236,7 +237,7 @@ impl GeyserEndpointConfig {
             bail!("endpoint '{}' is missing host", self.name);
         }
         if parsed.scheme() == "udp" {
-            crate::shred::ShredUdpBindConfig::parse_url(&self.endpoint)
+            crate::sol::shred::ShredUdpBindConfig::parse_url(&self.endpoint)
                 .with_context(|| format!("invalid UDP shred config for '{}'", self.name))?;
         }
         Ok(())
@@ -644,7 +645,7 @@ pub async fn run_geyser_stream(
             .await
         }
         EndpointTransport::ShredUdp => {
-            crate::shred::run_shred_udp_stream(
+            crate::sol::shred::run_shred_udp_stream(
                 config,
                 proxy_url,
                 source_label,

@@ -7,13 +7,12 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
-    JsonlWriter,
-    gmgn::{
+    core::{JsonlWriter, non_empty_or, optional_non_empty_str, wait_for_shutdown_signal},
+    feeds::gmgn::{
         GMGN_DEFAULT_HTTP_BASE, GMGN_DEFAULT_LIMIT, GmgnApiMode, GmgnConfig, GmgnIdentity,
         GmgnTrenchesQuery, GmgnWsMessage, normalize_default_i64s, normalize_default_strings,
         run_gmgn_ws_stream,
     },
-    non_empty_or, optional_non_empty_str, wait_for_shutdown_signal,
 };
 
 const LOG_PATH: &str = "logs/gmgn_ws.jsonl";

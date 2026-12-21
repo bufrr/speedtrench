@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 use tracing::{debug, error, info, warn};
 use url::Url;
 
-use crate::{
+use crate::core::{
     JsonlWriter, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
     wait_for_shutdown_signal,
 };
@@ -44,7 +44,7 @@ pub struct PendingNewTokenEvent {
     pub info: NewTokenInfo,
 }
 
-pub use crate::evm_token::{DecodedNewToken, NewTokenInfo};
+pub use crate::bsc::token::{DecodedNewToken, NewTokenInfo};
 
 /// Pluggable launchpad decoder.
 ///

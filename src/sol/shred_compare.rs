@@ -20,15 +20,18 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use crate::{
-    JsonlWriter,
-    geyser::{CommitmentArg, EndpointTransport, load_geyser_config_file, parse_shred_spec},
-    now_rfc3339_millis,
-    report::escape_html,
-    shred::{
-        SHRED_UDP_TRANSPORT, ShredHeaderInfo, ShredReassembler, ShredUdpBindConfig,
-        bind_shred_std_udp_socket, parse_shred_header,
+    core::{
+        JsonlWriter, now_rfc3339_millis,
+        report::escape_html,
+        stats::{nearest_rank_percentile, signed_delta_ms},
     },
-    stats::{nearest_rank_percentile, signed_delta_ms},
+    sol::{
+        geyser::{CommitmentArg, EndpointTransport, load_geyser_config_file, parse_shred_spec},
+        shred::{
+            SHRED_UDP_TRANSPORT, ShredHeaderInfo, ShredReassembler, ShredUdpBindConfig,
+            bind_shred_std_udp_socket, parse_shred_header,
+        },
+    },
 };
 
 /// Number of recent slots retained in the active per-shred map before finalizing into compact
@@ -1995,7 +1998,7 @@ pub fn write_shred_compare_html(summary: &ShredCompareSummary, path: &Path) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shred::{
+    use crate::sol::shred::{
         MerkleParams,
         tests::{build_merkle_fec_set, encode_entries_bincode, encode_legacy_tx},
     };

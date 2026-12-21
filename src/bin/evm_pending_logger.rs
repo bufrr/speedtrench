@@ -5,9 +5,11 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
-    evm_pending::{DEFAULT_EVM_PENDING_WS_URL, DecoderRegistry, run_pending_logger},
-    non_empty_or, optional_non_empty_str,
-    pending_decoders::build_decoders,
+    bsc::{
+        pending::{DEFAULT_EVM_PENDING_WS_URL, DecoderRegistry, run_pending_logger},
+        pending_decoders::build_decoders,
+    },
+    core::{non_empty_or, optional_non_empty_str},
 };
 
 const LOG_PATH: &str = "logs/evm_pending.jsonl";

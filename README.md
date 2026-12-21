@@ -24,22 +24,15 @@
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
 | `speedtrench`（默认主程序） | `src/bin/speedtrench.rs` | 按链/场景区分命令（`sol` / `bsc` / `shred`）的单时钟多源并发基准测试与 HTML/JSON 报告生成器 |
-| `shred`（库模块） | `src/shred.rs` | 原始 Solana UDP Shreds 监听、零分配头部解析、Merkle/Legacy 解析、Reed-Solomon FEC 恢复、`Vec<Entry>` 解码与 Pump.fun pre-exec 提取 |
-| `shred_compare`（库模块） | `src/shred_compare.rs` | 多端口原始 UDP Shreds 速度与 First-Seen 对比引擎、滑动窗口统计、Markdown/JSON 与 CSP 安全 HTML 报告 |
-| `chain` / `bsc`（库模块） | `src/chain.rs`、`src/bsc.rs` | 链标识与地址归一化、BSC RPC WS `eth_subscribe("logs")` 与 Four.meme V2 / Flap Portal ABI 解码 |
 | `pump_geyser_parser` | `src/bin/pump_geyser_parser.rs` | Solana 单/多节点实时监听与 JSONL 输出（≥2 节点时自动输出对比汇总） |
 | `okx_ws_logger` | `src/bin/okx_ws_logger.rs` | OKX WebSocket 实时订阅与原始帧 JSONL 记录器（支持 `--chain sol\|bsc`） |
 | `gmgn_ws_logger` | `src/bin/gmgn_ws_logger.rs` | GMGN 战壕 WebSocket（`trs_ws`）新币订阅与 JSONL 记录器 |
 | `evm_logs_logger` | `src/bin/evm_logs_logger.rs` | 通用 EVM logs 监听器（`--launchpad` 选择解码器） |
 | `evm_pending_logger` | `src/bin/evm_pending_logger.rs` | 通用 EVM pending 交易监听器（`--launchpad` 选择解码器） |
-| `gmgn`（库模块） | `src/gmgn.rs` | GMGN WebSocket/HTTP 协议、快照解析、新币去重与心跳实现 |
-| `fourmeme`（库模块） | `src/fourmeme.rs` | four.meme `TokenCreate` 日志解码器 |
-| `evm_logs`（库模块） | `src/evm_logs.rs` | 通用 `eth_subscribe(logs)` 订阅、filter 合并、解码器 trait/registry 与输出 |
-| `evm_pending`（库模块） | `src/evm_pending.rs` | 通用 `newPendingTransactions` 订阅、解码器 trait/registry 与输出 |
-| `evm_token`（库模块） | `src/evm_token.rs` | pending/logs 共用的新币信息结构 |
-| `fourmeme_pending`（库模块） | `src/fourmeme_pending.rs` | four.meme `createToken` 解码器与 CREATE2 地址推导 |
-| `pending_decoders`（库模块） | `src/pending_decoders.rs` | pending 内置 launchpad 解码器注册表 |
-| `log_decoders`（库模块） | `src/log_decoders.rs` | logs 内置 launchpad 解码器注册表 |
+| `core`（公共基础库模块） | `src/core/`（`mod.rs`、`chain.rs`、`proxy.rs`、`stats.rs`、`report.rs`） | 跨链公共运行时/时钟/信号/JSONL 工具、链标识与地址归一化、HTTP CONNECT 代理、延迟分位数统计与 CSP 安全静态 HTML 报告 |
+| `feeds`（外部行情源模块） | `src/feeds/`（`okx.rs`、`gmgn.rs`） | OKX（`ipublic` / `iprivate`）与 GMGN 战壕（`trs_ws` + `trenches_rank` 快照）WebSocket 协议、去重与心跳实现 |
+| `sol`（Solana 模块） | `src/sol/`（`geyser.rs`、`pump.rs`、`shred.rs`、`shred_compare.rs`） | Yellowstone gRPC / Solana RPC WS 订阅、Pump.fun `create`/`create_v2` 解析、原始 UDP Shreds 本地 Reed-Solomon FEC 组包与多端口 First-Seen 对比引擎 |
+| `bsc`（BSC / EVM 模块） | `src/bsc/`（`rpc_ws.rs`、`logs.rs`、`pending.rs`、`token.rs`、`log_decoders.rs`、`pending_decoders.rs`、`launchpads/`） | BSC RPC WS `eth_subscribe("logs")`（Four.meme V2 / Flap Portal）、通用 EVM logs / pending 订阅引擎与可插拔 launchpad 解码器（`launchpads/fourmeme.rs`、`launchpads/fourmeme_pending.rs`） |
 | GMGN 协议文档 | `docs/gmgn-trs-ws.md` | `trs_ws` 频道、快照、新币识别、翻译字段与实测结论 |
 | `pump_geyser.py` | `pump_geyser.py` | 零依赖 Python 备用脚本 |
 | 订阅与配置模板 | `okx_subscribe.json`、`okx_subscribe_public.json`、`geysers.example.json`、`bsc_rpcs.example.json`、`.env.example` | OKX 订阅负载与 Solana/BSC 多节点示例配置（不含任何真实密钥） |
@@ -448,17 +441,17 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 
 结构：
 
-- `src/evm_logs.rs`：链无关的 `eth_subscribe(logs)` 订阅、重连、合并 filter、去重与输出。
+- `src/bsc/logs.rs`：链无关的 `eth_subscribe(logs)` 订阅、重连、合并 filter、去重与输出。
   - `LogLaunchpadDecoder` trait：`id()` / `filter()` / `decode(log)`
   - `LogFilterSpec`：按地址和 `topic0` 组成的过滤条件，多个解码器的地址/topic 取并集
   - `LogDecoderRegistry`：按顺序尝试解码器
-- `src/fourmeme.rs`：four.meme `TokenCreate` 日志解码器
+- `src/bsc/launchpads/fourmeme.rs`：four.meme `TokenCreate` 日志解码器
   - 订阅目标为 `TokenManager2`（V2）地址 `0x5c952063c7fc8610ffdb798152d69f0b9550762b`
   - `topic0 = keccak256("TokenCreate(address,address,uint256,string,string,uint256,uint256,uint256)") = 0x396d5e902b675b032348d3d2e9517ee8f0c4a926603fbc075d3d282ff00cad20`
   - `TokenCreate` 没有 indexed 参数，`creator` / `token` / `name` / `symbol` 等字段从 `log.data` 解码
-- `src/log_decoders.rs`：内置 launchpad 解码器注册表（当前内置 `fourmeme`）
-- `src/evm_token.rs`：pending/logs 共用的 `NewTokenInfo`、`DecodedNewToken` 数据结构
-- 新增 launchpad 时：实现 `LogLaunchpadDecoder`，返回其地址/topic0 filter，并在 `log_decoders.rs` 注册 `id`；订阅、重连、去重和 JSONL 输出核心不用改。
+- `src/bsc/log_decoders.rs`：内置 launchpad 解码器注册表（当前内置 `fourmeme`）
+- `src/bsc/token.rs`：pending/logs 共用的 `NewTokenInfo`、`DecodedNewToken` 数据结构
+- 新增 launchpad 时：实现 `LogLaunchpadDecoder`，返回其地址/topic0 filter，并在 `src/bsc/log_decoders.rs` 注册 `id`；订阅、重连、去重和 JSONL 输出核心不用改。
 
 每条匹配日志输出一行 JSON（大整数用十进制字符串）：
 
@@ -500,17 +493,17 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 
 ### 结构
 
-- `src/evm_pending.rs`：链无关部分
+- `src/bsc/pending.rs`：链无关部分
   - `newPendingTransactions` full-tx 订阅、重连、心跳、去重
   - `PendingLaunchpadDecoder` trait
   - `DecoderRegistry`：按顺序尝试解码器
   - `NewTokenInfo` 通用字段（token/creator/name/symbol/request_id/total_supply/额外字段）
   - `PendingNewTokenEvent` 统一输出和 JSONL 写入循环
-- `src/fourmeme_pending.rs`：four.meme launchpad 解码器
+- `src/bsc/launchpads/fourmeme_pending.rs`：four.meme launchpad 解码器
   - 只处理 `tx.to == TokenManager2` 且 selector 为 `0x519ebb10` 的交易
   - 解码 `createArg` 得到 `requestId`、`salt`、`name`、`symbol`、`totalSupply`
   - 当前 classic four.meme token 由 factory `0x6e0c4ba9ce0c901f1bba6af55cd66da3b0443ef1` 以 CREATE2 部署，init code 为固定 EIP-1167 clone（init code hash `0x701a364cab6ae8867f16bae0a17fa0b01fe43e0770fa3655f31a03a54262e134`）；用 `createArg` 里的 salt 可在 pending 阶段算出最终 token 地址
-- `src/pending_decoders.rs`：内置 launchpad id 到 decoder 的注册表；新增 launchpad 时只需实现 `PendingLaunchpadDecoder` 并在这里注册，订阅/重连/去重/输出核心不用改。
+- `src/bsc/pending_decoders.rs`：内置 launchpad id 到 decoder 的注册表；新增 launchpad 时只需实现 `PendingLaunchpadDecoder` 并在这里注册，订阅/重连/去重/输出核心不用改。
 
 输出示例（fourmeme 解码器会填满通用字段）：
 

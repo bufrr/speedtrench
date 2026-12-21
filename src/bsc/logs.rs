@@ -3,7 +3,7 @@
 //! Chain-agnostic `eth_subscribe("logs")` handling with pluggable launchpad log
 //! decoders. The subscription filter is the union of all selected decoders'
 //! `address` and `topic0` filters; decoders still re-check the log themselves.
-//! The pending-transaction engine lives in [`crate::evm_pending`].
+//! The pending-transaction engine lives in [`crate::bsc::pending`].
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -28,11 +28,11 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::{
-    JsonlWriter,
-    evm_token::{DecodedNewToken, NewTokenInfo},
-    init_crypto_provider, now_utc,
-    proxy::connect_via_http_proxy,
-    wait_for_shutdown_signal,
+    bsc::token::{DecodedNewToken, NewTokenInfo},
+    core::{
+        JsonlWriter, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+        wait_for_shutdown_signal,
+    },
 };
 
 /// Default EVM WebSocket endpoint for the logs listener.

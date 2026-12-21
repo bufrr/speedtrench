@@ -1,16 +1,16 @@
 //! four.meme `TokenCreate` log decoder for the generic EVM logs engine.
 //!
 //! The generic subscription/filter/reconnect logic lives in
-//! [`crate::evm_logs`]. This module only adapts four.meme's TokenManager2
-//! `TokenCreate` log format into [`crate::evm_token::NewTokenInfo`].
+//! [`crate::bsc::logs`]. This module only adapts four.meme's TokenManager2
+//! `TokenCreate` log format into [`crate::bsc::token::NewTokenInfo`].
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    evm_logs::{LogFilterSpec, LogLaunchpadDecoder},
-    evm_token::{DecodedNewToken, NewTokenInfo},
+use crate::bsc::{
+    logs::{LogFilterSpec, LogLaunchpadDecoder},
+    token::{DecodedNewToken, NewTokenInfo},
 };
 
 /// TokenManager2 (V2) on BNB Smart Chain: current four.meme creation/trading contract.

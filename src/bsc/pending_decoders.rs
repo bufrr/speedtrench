@@ -2,13 +2,15 @@
 //!
 //! To add another launchpad: implement `PendingLaunchpadDecoder` in its own
 //! module, then add the id and constructor here. The pending subscription,
-//! reconnect, dedupe and output pipeline in `evm_pending` stays unchanged.
+//! reconnect, dedupe and output pipeline in [`crate::bsc::pending`] stays unchanged.
 
 use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{Result, bail};
 
-use crate::{evm_pending::PendingLaunchpadDecoder, fourmeme_pending::FourMemeDecoder};
+use crate::bsc::{
+    launchpads::fourmeme_pending::FourMemeDecoder, pending::PendingLaunchpadDecoder,
+};
 
 /// Launchpad ids currently compiled into the binary.
 pub const BUILTIN_LAUNCHPADS: &[&str] = &["fourmeme"];

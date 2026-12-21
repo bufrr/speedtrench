@@ -325,7 +325,7 @@ jq -c 'select(.event=="translation_update")' logs/gmgn_ws.jsonl
 | bsc | v1 / `trenches_delta` | `bsc_nc_*` | 40 个平台（`fourmeme`、`flap` 等） | `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0` |
 | robinhood | v2 / `trs_delta` | `rb_nc_*` | 71 个平台（`pons_v3`、`flap`、`pool_uniswap_v4` 等） | `11,20,24,12,26,0` |
 
-完整的内置平台列表见 `src/gmgn.rs` 中的 `GMGN_BSC_LAUNCHPAD_PLATFORMS` / `GMGN_ROBINHOOD_LAUNCHPAD_PLATFORMS`。这些列表来自 GMGN 战壕页面默认参数；GMGN 调整默认列表时可继续用 `--launchpad-platform` / `--quote-address-type` 覆盖。
+完整的内置平台列表见 `src/feeds/gmgn.rs` 中的 `GMGN_BSC_LAUNCHPAD_PLATFORMS` / `GMGN_ROBINHOOD_LAUNCHPAD_PLATFORMS`。这些列表来自 GMGN 战壕页面默认参数；GMGN 调整默认列表时可继续用 `--launchpad-platform` / `--quote-address-type` 覆盖。
 
 ```bash
 # BSC：自动尝试 v2、回退 v1，并使用内置 BSC 过滤
@@ -363,7 +363,7 @@ GMGN 的 HTTP 接口会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403�
 
 ## 10. 相关文件
 
-- [src/gmgn.rs](../src/gmgn.rs)：GMGN 协议、快照解析、订阅、心跳、翻译字段合并
+- [src/feeds/gmgn.rs](../src/feeds/gmgn.rs)：GMGN 协议、快照解析、订阅、心跳、翻译字段合并
 - [src/bin/gmgn_ws_logger.rs](../src/bin/gmgn_ws_logger.rs)：独立新币/翻译记录器
 - [src/bin/speedtrench.rs](../src/bin/speedtrench.rs)：基准测试中的 GMGN 源接入
 - [README.md](../README.md)：安装、Docker 与完整参数说明

@@ -15,10 +15,11 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::{
-    geyser::{GeyserEndpointConfig, ObservedGeyserEvent},
-    now_utc,
-    pump::{RawCompiledInstruction, parse_raw_transaction_instructions},
-    stats::SourceTelemetryEvent,
+    core::{now_utc, stats::SourceTelemetryEvent},
+    sol::{
+        geyser::{GeyserEndpointConfig, ObservedGeyserEvent},
+        pump::{RawCompiledInstruction, parse_raw_transaction_instructions},
+    },
 };
 
 pub const SHRED_UDP_TRANSPORT: &str = "shred-udp";
@@ -1790,7 +1791,7 @@ impl<K: Eq + std::hash::Hash + Clone> RingDedup<K> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::pump::{
+    use crate::sol::pump::{
         CREATE_DISCRIMINATOR, CREATE_V2_DISCRIMINATOR, CreateKind, PUMP_MINT_AUTHORITY,
         PUMP_PROGRAM_ID,
     };
