@@ -149,7 +149,7 @@ v1 链（例如 Solana、BSC）使用 `trenches_delta`：
 }
 ```
 
-v2 链（例如 Robinhood）使用 `trs_delta`，`filter_id` 形如 `rb_nc_<16hex>`。当前实测 `trs/api/v2/trenches_rank` 对 Solana/BSC 等返回“v2 not enabled for chain: ...”，这些链走 v1 + `trenches_delta`；Robinhood 走 v2 + `trs_delta`。
+v2 链（例如 Robinhood）使用 `trs_delta`，`filter_id` 形如 `rb_nc_<16hex>`。2026-12-23 实测：Solana 页面（真实 Chrome 抓包）走 v1 + `trenches_delta`；BSC 走 v2 + `trs_delta`（本工具实测为实时推送）；Robinhood 仍按 v2 + `trs_delta`（本次未重新验证）。Solana 的 `trs/api/v2/trenches_rank` 现在也会返回数据，但 `trs_delta` 约每分钟才批量推送一次（比链上晚约 30 秒），因此自动模式在 Solana 上先试 v1。
 
 订阅成功后的应答：
 
@@ -302,9 +302,9 @@ cargo build --release --locked
 常用参数：
 
 - `--chain sol|bsc|robinhood`（默认 `sol`）
-- `--launchpad-platform`：可重复或逗号分隔；省略时按 `--chain` 使用内置预设（sol: `Pump.fun`；bsc: GMGN BSC 默认列表；robinhood: GMGN Robinhood 默认列表）
+- `--launchpad-platform`：可重复或逗号分隔；省略时按 `--chain` 使用内置预设（sol: `Pump.fun,pump_mayhem`；bsc: GMGN BSC 默认列表；robinhood: GMGN Robinhood 默认列表）
 - `--quote-address-type`：省略时同上（sol: `4,5,3,1,13,26,0`；bsc: `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0`；robinhood: `11,20,24,12,26,0`）
-- `--api auto|v1|v2`
+- `--api auto|v1|v2`（auto：Solana 先 v1 后 v2，其他链先 v2 后 v1）
 - `--limit 60`
 - `--proxy` / `SPEEDTRENCH_PROXY`
 - `--log-path` / `--no-log-file` / `--duration`
@@ -357,7 +357,7 @@ GMGN 的 HTTP 接口会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403�
 - 翻译是异步的，`new_token` 首次出现时可能没有中文；需要等待后续 `translation_update`。
 - 纯 emoji 或 GMGN 翻译服务未处理的代币可能永远没有 `_cn` 字段。
 - 长时间运行时，当前实现会为每个见过的地址保留状态用于去重和翻译合并；如果运行数天，需要额外做状态清理。
-- `trs/api/v2` 只对部分链开启；以接口返回为准，自动模式会先试 v2 再回退 v1。
+- 各链实际使用的接口版本由 GMGN 决定；自动模式在 Solana 上先试 v1 再回退 v2，其他链先试 v2 再回退 v1。GMGN 把大量 Pump.fun 新币归到 `pump_mayhem` 平台，Solana 预设因此同时包含 `Pump.fun` 和 `pump_mayhem`。
 - 内置链预设目前覆盖 `sol` / `bsc` / `robinhood`；其他链需要显式提供平台和 quote 过滤条件。
 - 当前只处理 `new_creation` 列；`near_completion` / `completed` 的过滤和订阅逻辑尚未作为新币源接入。
 

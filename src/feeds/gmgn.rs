@@ -44,8 +44,10 @@ pub const GMGN_DEFAULT_APP_VER: &str = "20261214-1896-465c7db7";
 pub const GMGN_DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 pub const GMGN_DEFAULT_ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7";
 
-/// Default launchpad platforms used by the Solana Pump.fun trenches stream.
-pub const GMGN_DEFAULT_LAUNCHPAD_PLATFORMS: &[&str] = &["Pump.fun"];
+/// Default launchpad platforms used by the Solana Pump.fun trenches stream. GMGN files a
+/// large share of Pump.fun creations under `pump_mayhem`; with `Pump.fun` alone most new
+/// tokens are missing from the feed.
+pub const GMGN_DEFAULT_LAUNCHPAD_PLATFORMS: &[&str] = &["Pump.fun", "pump_mayhem"];
 /// Default `quote_address_type` values used by GMGN's Solana trenches page.
 pub const GMGN_DEFAULT_QUOTE_ADDRESS_TYPES: &[i64] = &[4, 5, 3, 1, 13, 26, 0];
 /// GMGN's default BSC new-creation filters (captured from the trenches page).
@@ -174,8 +176,8 @@ pub const GMGN_ROBINHOOD_QUOTE_ADDRESS_TYPES: &[i64] = &[11, 20, 24, 12, 26, 0];
 pub const GMGN_DEFAULT_LIMIT: u32 = 60;
 pub const GMGN_HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
-/// GMGN HTTP endpoint version. The frontend tries v2 first and transparently
-/// falls back to v1 when the chain does not support v2.
+/// GMGN HTTP endpoint version. Each version pairs with its own WebSocket channel;
+/// which one carries a chain's live pushes is GMGN's choice (see [`GmgnApiMode`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GmgnApiVersion {
     V1,
@@ -183,6 +185,13 @@ pub enum GmgnApiVersion {
 }
 
 impl GmgnApiVersion {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+        }
+    }
+
     pub fn path(self) -> &'static str {
         match self {
             Self::V1 => GMGN_TRENCHES_V1_PATH,
@@ -204,6 +213,20 @@ pub enum GmgnApiMode {
     Auto,
     V1,
     V2,
+}
+
+impl GmgnApiMode {
+    /// Order in which `Auto` tries the API versions for `chain`, following what GMGN's own
+    /// trenches page uses. Solana is served by v1 (`trenches_delta`): its v2 endpoint answers
+    /// as well, but `trs_delta` then only delivers a batch about once a minute instead of
+    /// live pushes. Every other chain uses v2 and keeps v1 as the fallback.
+    pub fn auto_order(chain: &str) -> [GmgnApiVersion; 2] {
+        if chain.eq_ignore_ascii_case("sol") {
+            [GmgnApiVersion::V1, GmgnApiVersion::V2]
+        } else {
+            [GmgnApiVersion::V2, GmgnApiVersion::V1]
+        }
+    }
 }
 
 /// Stable per-process identifiers placed in the GMGN WebSocket URL / API query.
@@ -1097,20 +1120,24 @@ impl GmgnHttpClient {
         let body = query.request_body(meta).to_string();
         match api_mode {
             GmgnApiMode::Auto => {
-                let v2_result = self
-                    .try_api(GmgnApiVersion::V2, &body, &query.chain, meta)
-                    .await;
-                match v2_result {
+                let [first, second] = GmgnApiMode::auto_order(&query.chain);
+                match self.try_api(first, &body, &query.chain, meta).await {
                     Ok(snapshot) => Ok(snapshot),
-                    Err(v2_err) => {
+                    Err(first_err) => {
                         debug!(
-                            error = %format!("{v2_err:#}"),
-                            "GMGN v2 trenches snapshot unavailable; falling back to v1"
+                            error = %format!("{first_err:#}"),
+                            tried = first.label(),
+                            fallback = second.label(),
+                            "GMGN trenches snapshot unavailable; falling back"
                         );
-                        self.try_api(GmgnApiVersion::V1, &body, &query.chain, meta)
+                        self.try_api(second, &body, &query.chain, meta)
                             .await
-                            .map_err(|v1_err| {
-                                anyhow!("GMGN v2 failed: {v2_err:#}; GMGN v1 failed: {v1_err:#}")
+                            .map_err(|second_err| {
+                                anyhow!(
+                                    "GMGN {} failed: {first_err:#}; GMGN {} failed: {second_err:#}",
+                                    first.label(),
+                                    second.label()
+                                )
                             })
                     }
                 }
@@ -1685,14 +1712,23 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_tries_v1_first_on_solana_and_v2_first_elsewhere() {
+        use GmgnApiVersion::{V1, V2};
+        assert_eq!(GmgnApiMode::auto_order("sol"), [V1, V2]);
+        assert_eq!(GmgnApiMode::auto_order("SOL"), [V1, V2]);
+        assert_eq!(GmgnApiMode::auto_order("bsc"), [V2, V1]);
+        assert_eq!(GmgnApiMode::auto_order("robinhood"), [V2, V1]);
+    }
+
+    #[test]
     fn query_body_contains_required_solana_filters() {
         let query = GmgnTrenchesQuery::sol_default();
         let body = query.request_body(None);
         assert_eq!(body["params"][0]["chain"], "sol");
         assert_eq!(body["params"][0]["new_creation"]["limit"], 60);
         assert_eq!(
-            body["params"][0]["new_creation"]["launchpad_platform"][0],
-            "Pump.fun"
+            body["params"][0]["new_creation"]["launchpad_platform"],
+            json!(["Pump.fun", "pump_mayhem"])
         );
         assert_eq!(
             body["params"][0]["new_creation"]["quote_address_type"][0],
