@@ -1062,8 +1062,10 @@ impl GmgnHttpClient {
             HeaderValue::from_static("application/json"),
         );
 
+        // Keep this close to the current Chrome release: GMGN's Cloudflare began rejecting
+        // the Chrome131 profile in December 2026 while newer profiles still pass.
         let mut builder = wreq::Client::builder()
-            .emulation(Emulation::Chrome131)
+            .emulation(Emulation::Chrome149)
             .default_headers(headers)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))

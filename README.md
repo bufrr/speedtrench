@@ -418,7 +418,7 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 6. 增量帧形如 `{"channel":"trenches_delta","data":{"fid":"...","v":"...","t":[{"c":"sol","a":"<mint>","f":{...}}]}}`。工具以初始快照为基线，只把之后首次出现的地址作为新币输出，并对同一帧内重复地址去重；断线重连后会重新拉取快照并继续以新快照为基线。
 7. 代币记录里的翻译字段位于 `ts_n` / `ts_s` / `ts_n_cn` / `ts_s_cn`（对应 `trans_name` / `trans_symbol` / `trans_name_zhcn` / `trans_symbol_zhcn`）。它们通常不在该地址首次出现的新币帧里，而是在后续更新帧到达；记录器会额外输出 `event:"translation_update"` 记录。若 GMGN 没有为该代币提供翻译（例如纯 emoji 名称），则 `_cn` 字段不存在。
 
-> 说明：GMGN 的 HTTP 快照接口（`trenches_rank`）通过内置的 `wreq`（BoringSSL `Chrome131` TLS/HTTP2 指纹模拟）原生请求，无需外部 `curl` 回退；如出口网络受限可配合 `--proxy` / `SPEEDTRENCH_PROXY` 使用。
+> 说明：GMGN 的 HTTP 快照接口（`trenches_rank`）通过内置的 `wreq`（BoringSSL `Chrome149` TLS/HTTP2 指纹模拟）原生请求，无需外部 `curl` 回退；如出口网络受限可配合 `--proxy` / `SPEEDTRENCH_PROXY` 使用。
 
 ---
 

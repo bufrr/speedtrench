@@ -347,7 +347,7 @@ jq -c 'select(.event=="translation_update")' logs/gmgn_ws.jsonl
 
 GMGN 的 HTTP 接口会对非浏览器 TLS/HTTP 指纹返回 Cloudflare 401/403。本仓库的策略是：
 
-1. 使用 `wreq`（BoringSSL `Emulation::Chrome131`）原生模拟 Chrome 浏览器 TLS/HTTP2 指纹直接请求 `trenches_rank`，不再调用外部 `curl` 子进程；
+1. 使用 `wreq`（BoringSSL `Emulation::Chrome149`）原生模拟 Chrome 浏览器 TLS/HTTP2 指纹直接请求 `trenches_rank`，不再调用外部 `curl` 子进程；
 2. WebSocket 使用 rustls/tungstenite 直连，配合浏览器风格的 `Origin` / `User-Agent` 等头；
 3. 两者统一支持通过 `--proxy` 或 `SPEEDTRENCH_PROXY` 走 HTTP 代理。
 
