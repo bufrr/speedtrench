@@ -58,6 +58,8 @@ pub struct OkxMintHit {
     pub send_timestamp_ms: Option<i64>,
     pub symbol: Option<String>,
     pub name: Option<String>,
+    /// OKX's numeric launchpad id (`protoId`), when present.
+    pub proto_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +163,7 @@ fn collect_mints_from_value(
                     send_timestamp_ms: effective_send_ts,
                     symbol,
                     name,
+                    proto_id: extract_non_empty_str(map, &["protoId"]),
                 });
             }
 
@@ -511,7 +514,7 @@ mod tests {
             r#"{{
                 "arg": {{ "channel": "dex-market-memepump-new-token", "chainIndex": "501" }},
                 "data": [
-                    {{ "ca": "{m1}", "createTime": "1734157953000", "sendTimestamp": "1734157953123", "symbol": "ALPHA", "name": "Alpha Coin" }},
+                    {{ "ca": "{m1}", "createTime": "1734157953000", "sendTimestamp": "1734157953123", "symbol": "ALPHA", "name": "Alpha Coin", "protoId": "139048" }},
                     {{ "ca": "{m2}", "createTime": "1734157953000", "sendTimestamp": 1734157954000, "symbol": "BETA", "name": "Beta Coin" }},
                     {{ "ca": "{m1}", "sendTimestamp": "1734157953999" }}
                 ]
@@ -528,7 +531,9 @@ mod tests {
         assert_eq!(hits[0].send_timestamp_ms, Some(1_734_157_953_123));
         assert_eq!(hits[0].symbol.as_deref(), Some("ALPHA"));
         assert_eq!(hits[0].name.as_deref(), Some("Alpha Coin"));
+        assert_eq!(hits[0].proto_id.as_deref(), Some("139048"));
 
+        assert_eq!(hits[1].proto_id, None);
         assert_eq!(hits[1].mint, m2);
         assert_eq!(hits[1].send_timestamp_ms, Some(1_734_157_954_000));
     }

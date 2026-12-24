@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::Write as _,
     path::Path,
     time::Instant,
@@ -27,6 +27,11 @@ pub struct ObservationMeta {
     /// True when observed pre-execution (e.g. raw UDP shreds) without transaction status meta.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_exec: bool,
+    /// Launchpad label in the reporting source's own terms: a plain name from on-chain sources
+    /// and GMGN (`pump.fun`, `flap`, ...), `okx:<protoId>` from OKX. Only used to decide which
+    /// tokens a source can be expected to deliver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchpad: Option<String>,
 }
 
 /// Runtime telemetry updates emitted by Geyser gRPC, Solana RPC WS, UDP shred, and WS workers.
@@ -105,7 +110,13 @@ pub struct SourceStats {
     /// by any executed source such as Yellowstone gRPC, Solana RPC WS, OKX, or GMGN).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unconfirmed_only: usize,
+    /// Tokens this source did not deliver although it covers their launchpad (or the launchpad
+    /// is unknown).
     pub missed: usize,
+    /// Tokens this source did not deliver from launchpads it does not cover; not counted as missed.
+    #[serde(default)]
+    pub other_launchpads: usize,
+    /// `total_seen / (total_seen + missed)`.
     pub coverage_pct: f64,
     pub rtt_samples: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,6 +178,9 @@ pub struct TokenArrivalRow {
     /// sources with no confirmed/executed confirmation in the measurement window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unconfirmed_only: bool,
+    /// Launchpad labels reported for this token by any source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launchpads: Vec<String>,
     pub arrivals: Vec<TokenSourceArrival>,
 }
 
@@ -190,6 +204,14 @@ pub struct LatencyTracker {
     sources: Vec<String>,
     runtime_state: HashMap<String, SourceRuntimeState>,
     per_mint: HashMap<String, HashMap<String, FirstSeen>>,
+    subscribed_launchpads: HashMap<String, Vec<&'static str>>,
+}
+
+fn launchpad_labels(observations: &HashMap<String, FirstSeen>) -> BTreeSet<&str> {
+    observations
+        .values()
+        .filter_map(|o| o.meta.launchpad.as_deref())
+        .collect()
 }
 
 impl LatencyTracker {
@@ -206,6 +228,7 @@ impl LatencyTracker {
             sources,
             runtime_state: HashMap::new(),
             per_mint: HashMap::new(),
+            subscribed_launchpads: HashMap::new(),
         }
     }
 
@@ -223,6 +246,42 @@ impl LatencyTracker {
         self.register_source(source);
         let state = self.runtime_state.entry(source.to_owned()).or_default();
         state.transport = transport.to_owned();
+    }
+
+    /// Declare the launchpads a source subscribes to, so that delivering none of a launchpad's
+    /// tokens still counts as missing them.
+    pub fn set_source_launchpads(&mut self, source: &str, launchpads: &[&'static str]) {
+        self.register_source(source);
+        self.subscribed_launchpads
+            .insert(source.to_owned(), launchpads.to_vec());
+    }
+
+    /// Count the tokens `source` did not deliver whose launchpad it does not cover.
+    ///
+    /// A source covers the launchpads it subscribes to plus every label seen on a token it did
+    /// deliver; the latter links the sources' different names for one launchpad. Doubtful cases
+    /// stay "missed": tokens without any label, and everything when the source delivered nothing.
+    fn count_other_launchpads(&self, source: &str) -> usize {
+        let mut covered: BTreeSet<&str> = BTreeSet::new();
+        let mut delivered_any = false;
+        for obs_map in self.per_mint.values() {
+            if obs_map.contains_key(source) {
+                delivered_any = true;
+                covered.extend(launchpad_labels(obs_map));
+            }
+        }
+        if !delivered_any {
+            return 0;
+        }
+        if let Some(subscribed) = self.subscribed_launchpads.get(source) {
+            covered.extend(subscribed);
+        }
+        self.per_mint
+            .values()
+            .filter(|obs_map| !obs_map.contains_key(source))
+            .map(launchpad_labels)
+            .filter(|labels| !labels.is_empty() && labels.is_disjoint(&covered))
+            .count()
     }
 
     pub fn apply_telemetry(&mut self, ev: SourceTelemetryEvent) {
@@ -338,9 +397,11 @@ impl LatencyTracker {
                         }
                     }
                 }
-                let missed = total_unique_mints.saturating_sub(total_seen);
-                let coverage_pct = if total_unique_mints > 0 {
-                    (total_seen as f64 / total_unique_mints as f64) * 100.0
+                let other_launchpads = self.count_other_launchpads(src);
+                let expected = total_unique_mints.saturating_sub(other_launchpads);
+                let missed = expected.saturating_sub(total_seen);
+                let coverage_pct = if expected > 0 {
+                    (total_seen as f64 / expected as f64) * 100.0
                 } else {
                     0.0
                 };
@@ -375,6 +436,7 @@ impl LatencyTracker {
                     unique_only,
                     unconfirmed_only,
                     missed,
+                    other_launchpads,
                     coverage_pct,
                     rtt_samples,
                     rtt_min_ms,
@@ -535,6 +597,10 @@ impl LatencyTracker {
                         first_seen_at: fastest_obs.wall_utc_rfc3339.clone(),
                         fastest_source: fastest_src.clone(),
                         unconfirmed_only,
+                        launchpads: launchpad_labels(obs_map)
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
                         arrivals,
                     },
                 ))
@@ -664,11 +730,11 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
     let _ = writeln!(out, "\n### Per-Source Status, RTT & Coverage");
     let _ = writeln!(
         out,
-        "| Source | Transport | Status | Events | Seen | Unique | Missed | Coverage | RTT P50 (ms) |"
+        "| Source | Transport | Status | Events | Seen | Unique | Missed | Other Launchpads | Coverage | RTT P50 (ms) |"
     );
     let _ = writeln!(
         out,
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for s in &summary.sources {
         let rtt_text = s
@@ -677,7 +743,7 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
             .unwrap_or_else(|| "—".to_owned());
         let _ = writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {:.1}% | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {:.1}% | {} |",
             s.source,
             s.transport,
             s.status,
@@ -685,8 +751,15 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
             s.total_seen,
             s.unique_only,
             s.missed,
+            s.other_launchpads,
             s.coverage_pct,
             rtt_text
+        );
+    }
+    if summary.sources.iter().any(|s| s.other_launchpads > 0) {
+        let _ = writeln!(
+            out,
+            "\n> Note: \"Other Launchpads\" counts tokens from launchpads a source does not cover. They are not missed and do not lower its coverage."
         );
     }
 
@@ -950,6 +1023,103 @@ mod tests {
         let md = format_summary_markdown(&summary);
         assert!(md.contains("solana-rpc-ws"));
         assert!(md.contains("geyser:fast - geyser:pub"));
+    }
+
+    /// Record `(source, mint, launchpad label)` observations and return the per-source stats.
+    fn source_stats(
+        tracker: &mut LatencyTracker,
+        observations: &[(&str, &str, Option<&str>)],
+    ) -> HashMap<String, SourceStats> {
+        for (source, mint, launchpad) in observations {
+            let _ = tracker.record(
+                source,
+                mint,
+                Instant::now(),
+                0,
+                String::new(),
+                ObservationMeta {
+                    launchpad: launchpad.map(str::to_owned),
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+        tracker
+            .summarize()
+            .sources
+            .into_iter()
+            .map(|s| (s.source.clone(), s))
+            .collect()
+    }
+
+    #[test]
+    fn coverage_only_counts_launchpads_a_source_covers() {
+        let mut tracker = LatencyTracker::new(vec!["geyser:a".to_owned(), "okx:pub".to_owned()]);
+        let stats = source_stats(
+            &mut tracker,
+            &[
+                ("geyser:a", "M1", Some("pump.fun")),
+                ("okx:pub", "M1", Some("okx:100")),
+                ("geyser:a", "M2", Some("pump.fun")),
+                ("okx:pub", "M2", Some("okx:200")),
+                ("geyser:a", "M3", Some("pump.fun")),
+                ("geyser:a", "M4", Some("pump.fun")),
+                // Same OKX launchpad id as a token the on-chain source delivered: a real miss.
+                ("okx:pub", "Missed", Some("okx:200")),
+                // An id the on-chain source never delivered: another launchpad.
+                ("okx:pub", "Other1", Some("okx:900")),
+                ("okx:pub", "Other2", Some("okx:900")),
+            ],
+        );
+        let chain = &stats["geyser:a"];
+        assert_eq!(
+            (chain.total_seen, chain.missed, chain.other_launchpads),
+            (4, 1, 2)
+        );
+        assert!((chain.coverage_pct - 80.0).abs() < 0.01);
+        // OKX covers Pump.fun too, so the two tokens it did not send are missed.
+        let okx = &stats["okx:pub"];
+        assert_eq!(
+            (okx.total_seen, okx.missed, okx.other_launchpads),
+            (5, 2, 0)
+        );
+
+        let summary = tracker.summarize();
+        let row = |mint: &str| summary.tokens.iter().find(|t| t.mint == mint).unwrap();
+        assert_eq!(row("M1").launchpads, ["okx:100", "pump.fun"]);
+        assert_eq!(row("Other1").launchpads, ["okx:900"]);
+        assert!(format_summary_markdown(&summary).contains("| 1 | 2 | 80.0% |"));
+    }
+
+    #[test]
+    fn coverage_keeps_doubtful_tokens_as_missed() {
+        let mut tracker = LatencyTracker::new(vec![
+            "bsc:a".to_owned(),
+            "bsc:dead".to_owned(),
+            "gmgn:bsc".to_owned(),
+        ]);
+        tracker.set_source_launchpads("bsc:a", &["fourmeme", "flap"]);
+        tracker.set_source_launchpads("bsc:dead", &["fourmeme", "flap"]);
+        let stats = source_stats(
+            &mut tracker,
+            &[
+                ("bsc:a", "T1", Some("flap")),
+                ("gmgn:bsc", "T1", Some("flap")),
+                // Subscribed launchpad, although none of its tokens were delivered.
+                ("gmgn:bsc", "T2", Some("fourmeme")),
+                ("gmgn:bsc", "T3", None),
+                ("gmgn:bsc", "T4", Some("geniusfun")),
+            ],
+        );
+        let a = &stats["bsc:a"];
+        assert_eq!((a.total_seen, a.missed, a.other_launchpads), (1, 2, 1));
+        // A source that delivered nothing gets no benefit of the doubt.
+        let dead = &stats["bsc:dead"];
+        assert_eq!(
+            (dead.total_seen, dead.missed, dead.other_launchpads),
+            (0, 4, 0)
+        );
+        assert_eq!(dead.coverage_pct, 0.0);
     }
 
     #[test]
