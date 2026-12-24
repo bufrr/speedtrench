@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 
 use speedtrench::{
     bsc::rpc_ws::{
-        BSC_RPC_WS_TRANSPORT, DEFAULT_BSC_RPC_WS_ENDPOINT, ObservedBscEvent,
+        BSC_RPC_WS_TRANSPORT, BscLaunchpad, DEFAULT_BSC_RPC_WS_ENDPOINT, ObservedBscEvent,
         resolve_bsc_rpc_endpoints, run_bsc_rpc_ws_stream,
     },
     core::{
@@ -42,6 +42,7 @@ use speedtrench::{
             CommitmentArg, DEFAULT_GEYSER_ENDPOINT, ObservedGeyserEvent,
             parse_commitment_or_default, resolve_geyser_endpoints, run_geyser_stream,
         },
+        pump::PUMP_LAUNCHPAD,
         shred_compare::{
             ShredCompareConfig, format_shred_compare_markdown, resolve_shred_compare_sources,
             run_shred_compare, write_shred_compare_html, write_shred_compare_json,
@@ -606,9 +607,15 @@ async fn main() -> Result<()> {
     tracker.set_proxy_display(proxy.as_deref().map(mask_proxy_for_display));
     for ep in &sol_endpoints {
         tracker.set_source_transport(&ep.source_label(), ep.transport().as_str());
+        tracker.set_source_launchpads(&ep.source_label(), &[PUMP_LAUNCHPAD]);
     }
     for ep in &bsc_endpoints {
-        tracker.set_source_transport(&format!("bsc:{}", ep.name), BSC_RPC_WS_TRANSPORT);
+        let source = format!("bsc:{}", ep.name);
+        tracker.set_source_transport(&source, BSC_RPC_WS_TRANSPORT);
+        tracker.set_source_launchpads(
+            &source,
+            &[BscLaunchpad::Fourmeme.as_str(), BscLaunchpad::Flap.as_str()],
+        );
     }
     for feed in &okx_feeds {
         tracker.set_source_transport(&feed.source_name, "okx-ws");
@@ -936,6 +943,7 @@ fn process_event(
                 symbol: Some(obs.event.coin.symbol.clone()),
                 okx_send_timestamp_ms: None,
                 pre_exec: obs.event.pre_exec,
+                launchpad: Some(PUMP_LAUNCHPAD.to_owned()),
             };
 
             if let Some(outcome) = tracker.record(
@@ -989,6 +997,7 @@ fn process_event(
                 symbol: Some(obs.event.token.symbol.clone()),
                 okx_send_timestamp_ms: None,
                 pre_exec: false,
+                launchpad: Some(obs.event.token.launchpad.to_string()),
             };
 
             if let Some(outcome) = tracker.record(
@@ -1048,6 +1057,7 @@ fn process_event(
                     symbol: hit.symbol.clone(),
                     okx_send_timestamp_ms: hit.send_timestamp_ms,
                     pre_exec: false,
+                    launchpad: hit.proto_id.as_ref().map(|id| format!("okx:{id}")),
                 };
                 if let Some(outcome) = tracker.record(
                     &msg.source_name,
@@ -1104,6 +1114,11 @@ fn process_event(
                     symbol: entry.token.symbol.clone(),
                     okx_send_timestamp_ms: None,
                     pre_exec: false,
+                    launchpad: entry
+                        .token
+                        .launchpad_platform
+                        .as_deref()
+                        .map(str::to_ascii_lowercase),
                 };
                 if let Some(outcome) = tracker.record(
                     &entry.source,

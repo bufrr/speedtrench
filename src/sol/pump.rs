@@ -10,6 +10,9 @@ use yellowstone_grpc_proto::prelude::{
 /// Pump.fun Bonding Curve Program ID: `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`
 pub const PUMP_PROGRAM_ID_STR: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 
+/// Launchpad name for everything the on-chain Pump.fun decoders emit.
+pub const PUMP_LAUNCHPAD: &str = "pump.fun";
+
 /// Pre-decoded 32-byte Pump.fun Program ID for zero-allocation comparison on hot path.
 pub const PUMP_PROGRAM_ID: [u8; 32] = [
     1, 86, 224, 246, 147, 102, 90, 207, 68, 219, 21, 104, 191, 23, 91, 170, 81, 137, 203, 151,

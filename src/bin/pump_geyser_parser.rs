@@ -308,6 +308,7 @@ fn handle_event(
         symbol: Some(obs.event.coin.symbol.clone()),
         okx_send_timestamp_ms: None,
         pre_exec: obs.event.pre_exec,
+        launchpad: None,
     };
 
     if let Some(outcome) = tracker.record(

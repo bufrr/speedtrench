@@ -308,7 +308,7 @@ footer {{
         html,
         r#"  <section class="card">
     <h2>Per-Source Status, RTT &amp; Coverage</h2>
-    <p class="note">Connection transport, health status, ping/connect RTT, total raw events received, unique mint coverage, and missed counts.</p>"#
+    <p class="note">Connection transport, health status, ping/connect RTT, total raw events received, unique mint coverage, and missed counts. &ldquo;Other Launchpads&rdquo; are tokens from launchpads a source does not cover; they do not lower its coverage.</p>"#
     );
     if !summary.sources.is_empty() {
         let _ = writeln!(
@@ -330,6 +330,7 @@ footer {{
             <th class="num">Seen Mints</th>
             <th class="num">Unique Only</th>
             <th class="num">Missed</th>
+            <th class="num">Other Launchpads</th>
             <th class="num">Coverage</th>
             <th class="num">RTT P50 (ms)</th>
             <th class="num">RTT Avg (ms)</th>
@@ -363,6 +364,7 @@ footer {{
             <td class="num">{seen}</td>
             <td class="num">{unique}</td>
             <td class="num">{missed}</td>
+            <td class="num">{other}</td>
             <td class="num">{cov:.1}%</td>
             <td class="num">{rtt_p50}</td>
             <td class="num">{rtt_avg}</td>
@@ -375,6 +377,7 @@ footer {{
             seen = s.total_seen,
             unique = s.unique_only,
             missed = s.missed,
+            other = s.other_launchpads,
             cov = s.coverage_pct,
             rtt_p50 = escape_html(&rtt_p50_text),
             rtt_avg = escape_html(&rtt_avg_text),

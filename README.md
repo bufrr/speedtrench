@@ -283,6 +283,9 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
 - 成对延迟分布内联 SVG 水平条形图（`P50` 柱 + `P25–P90` 须线）与 `Min / P25 / P50 / P75 / P90 / Max / Avg / 胜率` 矩阵表
 - `OKX sendTimestamp − 节点` 与 `OKX 接收 − sendTimestamp` UTC 墙钟对比表（如有 OKX 源）
 - 各数据源连接协议、状态、Ping/Connect RTT、原始事件数、覆盖率与漏报统计表（含 SVG 覆盖率图）
+  - 覆盖率 = `Seen / (Seen + Missed)`，只统计该数据源覆盖的发射平台：链上源为其订阅的平台（Solana 为 Pump.fun，BSC 为 Four.meme / Flap），其余由本次运行中该源实际推送过的代币的平台标签推断
+  - 其他平台的代币计入 `Other Launchpads`（JSON 字段 `other_launchpads`），不算漏报；平台未知的代币，以及整场没有推送任何代币的数据源，仍全部按漏报计算
+  - JSON 摘要中每枚代币的 `launchpads` 列出各源给出的平台标签（OKX 为 `okx:<protoId>`），可用于核对
 - 逐代币到达时间线矩阵（标出每枚新币的最快源 `★` 与其余源的相对延迟 `+XX.X ms`）
 
 ### 将 GMGN 战壕 WS 纳入基准对比
