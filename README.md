@@ -286,6 +286,7 @@ export SPEEDTRENCH_PROXY="http://127.0.0.1:7890"
   - 覆盖率 = `Seen / (Seen + Missed)`，只统计该数据源覆盖的发射平台：链上源为其订阅的平台（Solana 为 Pump.fun，BSC 为 Four.meme / Flap），其余由本次运行中该源实际推送过的代币的平台标签推断
   - 其他平台的代币计入 `Other Launchpads`（JSON 字段 `other_launchpads`），不算漏报；平台未知的代币，以及整场没有推送任何代币的数据源，仍全部按漏报计算
   - JSON 摘要中每枚代币的 `launchpads` 列出各源给出的平台标签（OKX 为 `okx:<protoId>`），可用于核对
+  - BSC：区块时间早于测速开始的代币对所有数据源都不计入（只有滞后的节点还会推送它们），数量见 `ignored_pre_run`；链上源的到达时间比区块时间晚的中位数见 `block_lag_p50_ms`，达到 3 秒时报告会给出警告，此时不要使用该源的延迟数据
 - 逐代币到达时间线矩阵（标出每枚新币的最快源 `★` 与其余源的相对延迟 `+XX.X ms`）
 
 ### 将 GMGN 战壕 WS 纳入基准对比

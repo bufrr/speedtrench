@@ -2,7 +2,7 @@ use std::{fmt::Write as _, path::Path};
 
 use anyhow::{Context, Result};
 
-use crate::core::stats::{BenchmarkSummary, PairwiseStats, SourceStats};
+use crate::core::stats::{BenchmarkSummary, PairwiseStats, SourceStats, data_quality_notes};
 
 /// Escape HTML special characters so untrusted on-chain token metadata and labels
 /// can never inject markup or script elements.
@@ -310,6 +310,9 @@ footer {{
     <h2>Per-Source Status, RTT &amp; Coverage</h2>
     <p class="note">Connection transport, health status, ping/connect RTT, total raw events received, unique mint coverage, and missed counts. &ldquo;Other Launchpads&rdquo; are tokens from launchpads a source does not cover; they do not lower its coverage.</p>"#
     );
+    for note in data_quality_notes(summary) {
+        let _ = writeln!(html, r#"    <p class="note">{}</p>"#, escape_html(&note));
+    }
     if !summary.sources.is_empty() {
         let _ = writeln!(
             html,
