@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fmt,
     path::Path,
     time::{Duration, Instant},
@@ -22,8 +22,13 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::core::{
-    chain::normalize_evm_address, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+    chain::normalize_evm_address,
+    init_crypto_provider, now_utc,
+    proxy::connect_via_http_proxy,
     stats::SourceTelemetryEvent,
+    stream::{
+        RingDedup, emit_raw_event, emit_rtt, emit_status, sleep_or_shutdown, wait_for_shutdown,
+    },
 };
 
 /// Default free, tokenless BSC RPC WebSocket endpoint.
@@ -751,7 +756,7 @@ pub async fn run_bsc_rpc_ws_stream(
 
                             if let Some(event) = parse_bsc_log_notification_frame(raw, &observed_at, source_field) {
                                 emit_raw_event(&telemetry_tx, &source_label);
-                                if !dedup.insert((event.tx_hash.clone(), event.token.address.clone())) {
+                                if !dedup.insert_if_new((event.tx_hash.clone(), event.token.address.clone())) {
                                     continue;
                                 }
                                 if tx.send(ObservedBscEvent {
@@ -851,82 +856,6 @@ pub async fn run_bsc_rpc_ws_stream(
             return Ok(());
         }
         backoff = (backoff * 2).min(max_backoff);
-    }
-}
-
-struct RingDedup<T> {
-    capacity: usize,
-    set: HashSet<T>,
-    order: VecDeque<T>,
-}
-
-impl<T: Eq + std::hash::Hash + Clone> RingDedup<T> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            set: HashSet::with_capacity(capacity),
-            order: VecDeque::with_capacity(capacity),
-        }
-    }
-
-    fn insert(&mut self, item: T) -> bool {
-        if !self.set.insert(item.clone()) {
-            return false;
-        }
-        self.order.push_back(item);
-        while self.order.len() > self.capacity {
-            if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
-            }
-        }
-        true
-    }
-}
-
-fn emit_status(
-    tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
-    source: &str,
-    transport: &str,
-    status: &str,
-) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::Status {
-            source: source.to_owned(),
-            transport: transport.to_owned(),
-            status: status.to_owned(),
-        });
-    }
-}
-
-fn emit_raw_event(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RawEvent {
-            source: source.to_owned(),
-        });
-    }
-}
-
-fn emit_rtt(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str, rtt_ms: f64) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RttMs {
-            source: source.to_owned(),
-            rtt_ms,
-        });
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    let _ = shutdown.changed().await;
-}
-
-async fn sleep_or_shutdown(dur: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown) => true,
-        _ = tokio::time::sleep(dur) => *shutdown.borrow(),
     }
 }
 

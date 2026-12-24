@@ -2,6 +2,7 @@ pub mod chain;
 pub mod proxy;
 pub mod report;
 pub mod stats;
+pub(crate) mod stream;
 
 use std::{
     fs::{File, OpenOptions},

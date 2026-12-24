@@ -19,8 +19,11 @@ use tracing::{debug, error, info, warn};
 use url::Url;
 
 use crate::core::{
-    chain::Chain, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+    chain::Chain,
+    init_crypto_provider, now_utc,
+    proxy::connect_via_http_proxy,
     stats::SourceTelemetryEvent,
+    stream::{emit_raw_event, emit_rtt, emit_status, sleep_or_shutdown, wait_for_shutdown},
 };
 
 pub const OKX_PRIVATE_WS_URL: &str = "wss://wsdexpri.okx.com/ws/v5/iprivate";
@@ -489,57 +492,6 @@ pub async fn run_okx_ws_stream(
             return Ok(());
         }
         backoff = (backoff * 2).min(max_backoff);
-    }
-}
-
-fn emit_status(
-    tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
-    source: &str,
-    transport: &str,
-    status: &str,
-) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::Status {
-            source: source.to_owned(),
-            transport: transport.to_owned(),
-            status: status.to_owned(),
-        });
-    }
-}
-
-fn emit_raw_event(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RawEvent {
-            source: source.to_owned(),
-        });
-    }
-}
-
-fn emit_rtt(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str, rtt_ms: f64) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RttMs {
-            source: source.to_owned(),
-            rtt_ms,
-        });
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
-async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown) => true,
-        _ = tokio::time::sleep(duration) => false,
     }
 }
 

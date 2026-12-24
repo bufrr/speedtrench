@@ -359,13 +359,13 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 
 - `--chain sol`：监控链，可选 `sol`（默认）、`bsc`、`robinhood`；其他链需显式传过滤条件。
 - `--launchpad-platform` / `--quote-address-type`：省略时按 `--chain` 使用内置预设：
-  - `sol`：`Pump.fun` / `4,5,3,1,13,26,0`
+  - `sol`：`Pump.fun,pump_mayhem` / `4,5,3,1,13,26,0`
   - `bsc`：GMGN BSC 战壕默认平台列表（含 `fourmeme`、`flap` 等）/ `6,7,1,19,16,8,3,9,10,2,17,18,27,26,0`
   - `robinhood`：GMGN Robinhood 战壕默认平台列表（含 `pons_v3`、`flap`、`pool_uniswap_v4` 等）/ `11,20,24,12,26,0`
 
   显式传入时覆盖预设；自定义其他链时这两项都需要提供，否则接口可能返回空 `tokens` / 空 `version`。
 - `--limit 60`：`new_creation` 初始快照数量。
-- `--api auto`：先尝试 `/trs/api/v2/trenches_rank`，不可用时回退 `/trs/api/v1/trenches_rank`。BSC 走 v1、Robinhood 走 v2。
+- `--api auto`：按 GMGN 页面实际用法选择版本。Solana 只用 `/trs/api/v1/trenches_rank`（频道 `trenches_delta`），失败时报错并重试，不回退 v2；其他链先试 v2（频道 `trs_delta`），不可用时回退 v1。Solana 的 v2 接口也会返回数据，但 `trs_delta` 约每分钟才批量推送一次，不能用于测速；确需使用时可显式传 `--api v2`。
 - `--ws-url` / `GMGN_WS_URL`：直接传入浏览器 DevTools 中复制的完整 `wss://ws.gmgn.ai/trs_ws?...` 地址（使用自己的 `device_id` / `tab_id` 等）。
 - `--proxy` / `SPEEDTRENCH_PROXY`：HTTP CONNECT 代理（同时作用于快照 HTTP 与 WebSocket）。
 - `--log-path`、`--no-log-file`、`--duration` 与 OKX 记录器一致。
@@ -418,7 +418,7 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 6. 增量帧形如 `{"channel":"trenches_delta","data":{"fid":"...","v":"...","t":[{"c":"sol","a":"<mint>","f":{...}}]}}`。工具以初始快照为基线，只把之后首次出现的地址作为新币输出，并对同一帧内重复地址去重；断线重连后会重新拉取快照并继续以新快照为基线。
 7. 代币记录里的翻译字段位于 `ts_n` / `ts_s` / `ts_n_cn` / `ts_s_cn`（对应 `trans_name` / `trans_symbol` / `trans_name_zhcn` / `trans_symbol_zhcn`）。它们通常不在该地址首次出现的新币帧里，而是在后续更新帧到达；记录器会额外输出 `event:"translation_update"` 记录。若 GMGN 没有为该代币提供翻译（例如纯 emoji 名称），则 `_cn` 字段不存在。
 
-> 说明：GMGN 的 HTTP 快照接口（`trenches_rank`）通过内置的 `wreq`（BoringSSL `Chrome131` TLS/HTTP2 指纹模拟）原生请求，无需外部 `curl` 回退；如出口网络受限可配合 `--proxy` / `SPEEDTRENCH_PROXY` 使用。
+> 说明：GMGN 的 HTTP 快照接口（`trenches_rank`）通过内置的 `wreq`（BoringSSL `Chrome149` TLS/HTTP2 指纹模拟）原生请求，无需外部 `curl` 回退；如出口网络受限可配合 `--proxy` / `SPEEDTRENCH_PROXY` 使用。
 
 ---
 

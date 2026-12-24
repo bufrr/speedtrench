@@ -30,7 +30,9 @@ use url::Url;
 use crate::{
     bsc::token::{DecodedNewToken, NewTokenInfo},
     core::{
-        JsonlWriter, init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+        JsonlWriter, init_crypto_provider, now_utc,
+        proxy::connect_via_http_proxy,
+        stream::{sleep_or_shutdown, wait_for_shutdown},
         wait_for_shutdown_signal,
     },
 };
@@ -531,25 +533,6 @@ fn emit_event(event: &LogNewTokenEvent, log_writer: Option<&mut JsonlWriter>) {
         {
             warn!(error = %err, "failed to append EVM new_token record to JSONL log");
         }
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
-async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown) => true,
-        _ = tokio::time::sleep(duration) => false,
     }
 }
 

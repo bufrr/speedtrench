@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fmt,
     path::Path,
     str::FromStr,
@@ -34,8 +34,12 @@ use yellowstone_grpc_proto::prelude::{
 
 use crate::{
     core::{
-        init_crypto_provider, now_utc, proxy::connect_via_http_proxy,
+        init_crypto_provider, now_utc,
+        proxy::connect_via_http_proxy,
         stats::SourceTelemetryEvent,
+        stream::{
+            RingDedup, emit_raw_event, emit_rtt, emit_status, sleep_or_shutdown, wait_for_shutdown,
+        },
     },
     sol::pump::{
         CoinEvent, PUMP_MINT_AUTHORITY_STR, PUMP_PROGRAM_ID_STR, parse_logs_notification_frame,
@@ -1119,36 +1123,6 @@ async fn run_solana_rpc_ws_stream(
     }
 }
 
-struct RingDedup<K> {
-    capacity: usize,
-    queue: VecDeque<K>,
-    set: HashSet<K>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone> RingDedup<K> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            queue: VecDeque::with_capacity(capacity),
-            set: HashSet::with_capacity(capacity),
-        }
-    }
-
-    fn insert_if_new(&mut self, key: K) -> bool {
-        if self.set.contains(&key) {
-            return false;
-        }
-        if self.queue.len() >= self.capacity
-            && let Some(oldest) = self.queue.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        self.queue.push_back(key.clone());
-        self.set.insert(key);
-        true
-    }
-}
-
 fn log_rpc_ws_control_frame(source_label: &str, raw: &str) {
     match classify_rpc_ws_control_frame(raw) {
         RpcWsControlFrame::SubscribeAck(sub_id) => {
@@ -1199,62 +1173,11 @@ fn classify_rpc_ws_control_frame(raw: &str) -> RpcWsControlFrame {
     RpcWsControlFrame::Other
 }
 
-fn emit_status(
-    tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
-    source: &str,
-    transport: &str,
-    status: &str,
-) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::Status {
-            source: source.to_owned(),
-            transport: transport.to_owned(),
-            status: status.to_owned(),
-        });
-    }
-}
-
-fn emit_raw_event(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RawEvent {
-            source: source.to_owned(),
-        });
-    }
-}
-
-fn emit_rtt(tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>, source: &str, rtt_ms: f64) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::RttMs {
-            source: source.to_owned(),
-            rtt_ms,
-        });
-    }
-}
-
 fn is_auth_error(status: &tonic::Status) -> bool {
     matches!(
         status.code(),
         tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
     )
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
-async fn sleep_or_shutdown(duration: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown) => true,
-        _ = tokio::time::sleep(duration) => false,
-    }
 }
 
 #[cfg(test)]

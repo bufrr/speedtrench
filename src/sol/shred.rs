@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     time::{Duration, Instant},
 };
@@ -15,7 +15,11 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::{
-    core::{now_utc, stats::SourceTelemetryEvent},
+    core::{
+        now_utc,
+        stats::SourceTelemetryEvent,
+        stream::{RingDedup, emit_status, wait_for_shutdown},
+    },
     sol::{
         geyser::{GeyserEndpointConfig, ObservedGeyserEvent},
         pump::{RawCompiledInstruction, parse_raw_transaction_instructions},
@@ -1715,21 +1719,6 @@ fn log_final_shred_stats(source_label: &str, stats: &ShredRuntimeStats) {
     );
 }
 
-fn emit_status(
-    tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
-    source: &str,
-    transport: &str,
-    status: &str,
-) {
-    if let Some(tx) = tx {
-        let _ = tx.send(SourceTelemetryEvent::Status {
-            source: source.to_owned(),
-            transport: transport.to_owned(),
-            status: status.to_owned(),
-        });
-    }
-}
-
 fn flush_raw_events(
     tx: &Option<mpsc::UnboundedSender<SourceTelemetryEvent>>,
     source: &str,
@@ -1744,47 +1733,6 @@ fn flush_raw_events(
             source: source.to_owned(),
             count,
         });
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-    while shutdown.changed().await.is_ok() {
-        if *shutdown.borrow() {
-            return;
-        }
-    }
-}
-
-struct RingDedup<K> {
-    capacity: usize,
-    queue: VecDeque<K>,
-    set: HashSet<K>,
-}
-
-impl<K: Eq + std::hash::Hash + Clone> RingDedup<K> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            queue: VecDeque::with_capacity(capacity),
-            set: HashSet::with_capacity(capacity),
-        }
-    }
-
-    fn insert_if_new(&mut self, key: K) -> bool {
-        if self.set.contains(&key) {
-            return false;
-        }
-        if self.queue.len() >= self.capacity
-            && let Some(oldest) = self.queue.pop_front()
-        {
-            self.set.remove(&oldest);
-        }
-        self.queue.push_back(key.clone());
-        self.set.insert(key);
-        true
     }
 }
 

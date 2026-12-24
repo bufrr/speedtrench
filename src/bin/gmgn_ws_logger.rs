@@ -51,7 +51,7 @@ struct Cli {
     #[arg(long, env = "GMGN_LIMIT", default_value_t = GMGN_DEFAULT_LIMIT)]
     limit: u32,
 
-    /// GMGN trenches_rank API version: auto tries v2 then v1
+    /// GMGN trenches_rank API version: auto uses v1 on Solana, v2 then v1 elsewhere
     #[arg(long, value_enum, env = "GMGN_API", default_value = "auto")]
     api: GmgnApiMode,
 
@@ -262,7 +262,10 @@ mod tests {
         let sol_platforms = GmgnTrenchesQuery::chain_default_platforms("sol");
         let sol_quote_types = GmgnTrenchesQuery::chain_default_quote_address_types("sol");
         let default_platforms = normalize_default_strings(&[], sol_platforms);
-        assert_eq!(default_platforms, vec!["Pump.fun".to_owned()]);
+        assert_eq!(
+            default_platforms,
+            vec!["Pump.fun".to_owned(), "pump_mayhem".to_owned()]
+        );
         let default_quote_types = normalize_default_i64s(&[], sol_quote_types);
         assert_eq!(default_quote_types, sol_quote_types.to_vec());
         assert_eq!(
