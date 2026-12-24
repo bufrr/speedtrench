@@ -51,7 +51,7 @@ struct Cli {
     #[arg(long, env = "GMGN_LIMIT", default_value_t = GMGN_DEFAULT_LIMIT)]
     limit: u32,
 
-    /// GMGN trenches_rank API version: auto tries v1 then v2 on Solana, v2 then v1 elsewhere
+    /// GMGN trenches_rank API version: auto uses v1 on Solana, v2 then v1 elsewhere
     #[arg(long, value_enum, env = "GMGN_API", default_value = "auto")]
     api: GmgnApiMode,
 

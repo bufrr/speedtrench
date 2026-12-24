@@ -365,7 +365,7 @@ GMGN 源在报告中的名称按子命令自动对应为 `gmgn:sol` 或 `gmgn:bs
 
   显式传入时覆盖预设；自定义其他链时这两项都需要提供，否则接口可能返回空 `tokens` / 空 `version`。
 - `--limit 60`：`new_creation` 初始快照数量。
-- `--api auto`：按 GMGN 页面实际用法选择版本。Solana 先试 `/trs/api/v1/trenches_rank`（频道 `trenches_delta`），不可用时回退 v2；其他链先试 v2（频道 `trs_delta`），不可用时回退 v1。Solana 的 v2 接口也会返回数据，但 `trs_delta` 约每分钟才批量推送一次，不能用于测速。
+- `--api auto`：按 GMGN 页面实际用法选择版本。Solana 只用 `/trs/api/v1/trenches_rank`（频道 `trenches_delta`），失败时报错并重试，不回退 v2；其他链先试 v2（频道 `trs_delta`），不可用时回退 v1。Solana 的 v2 接口也会返回数据，但 `trs_delta` 约每分钟才批量推送一次，不能用于测速；确需使用时可显式传 `--api v2`。
 - `--ws-url` / `GMGN_WS_URL`：直接传入浏览器 DevTools 中复制的完整 `wss://ws.gmgn.ai/trs_ws?...` 地址（使用自己的 `device_id` / `tab_id` 等）。
 - `--proxy` / `SPEEDTRENCH_PROXY`：HTTP CONNECT 代理（同时作用于快照 HTTP 与 WebSocket）。
 - `--log-path`、`--no-log-file`、`--duration` 与 OKX 记录器一致。

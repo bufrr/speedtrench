@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use futures::{SinkExt, StreamExt};
 use http::HeaderValue;
@@ -216,15 +216,18 @@ pub enum GmgnApiMode {
 }
 
 impl GmgnApiMode {
-    /// Order in which `Auto` tries the API versions for `chain`, following what GMGN's own
-    /// trenches page uses. Solana is served by v1 (`trenches_delta`): its v2 endpoint answers
-    /// as well, but `trs_delta` then only delivers a batch about once a minute instead of
-    /// live pushes. Every other chain uses v2 and keeps v1 as the fallback.
-    pub fn auto_order(chain: &str) -> [GmgnApiVersion; 2] {
-        if chain.eq_ignore_ascii_case("sol") {
-            [GmgnApiVersion::V1, GmgnApiVersion::V2]
-        } else {
-            [GmgnApiVersion::V2, GmgnApiVersion::V1]
+    /// API versions to try for `chain`, in order.
+    ///
+    /// `Auto` follows what GMGN's own trenches page uses. Solana is v1 (`trenches_delta`)
+    /// with no fallback: v2 answers there too, but its `trs_delta` channel only delivers a
+    /// batch about once a minute, which would be reported as GMGN being ~30 s late. A failed
+    /// v1 request is retried instead. Other chains use v2 and fall back to v1.
+    pub fn versions_for(self, chain: &str) -> &'static [GmgnApiVersion] {
+        match self {
+            Self::V1 => &[GmgnApiVersion::V1],
+            Self::V2 => &[GmgnApiVersion::V2],
+            Self::Auto if chain.eq_ignore_ascii_case("sol") => &[GmgnApiVersion::V1],
+            Self::Auto => &[GmgnApiVersion::V2, GmgnApiVersion::V1],
         }
     }
 }
@@ -1118,39 +1121,21 @@ impl GmgnHttpClient {
         meta: Option<&GmgnConnectionMeta>,
     ) -> Result<GmgnSnapshot> {
         let body = query.request_body(meta).to_string();
-        match api_mode {
-            GmgnApiMode::Auto => {
-                let [first, second] = GmgnApiMode::auto_order(&query.chain);
-                match self.try_api(first, &body, &query.chain, meta).await {
-                    Ok(snapshot) => Ok(snapshot),
-                    Err(first_err) => {
-                        debug!(
-                            error = %format!("{first_err:#}"),
-                            tried = first.label(),
-                            fallback = second.label(),
-                            "GMGN trenches snapshot unavailable; falling back"
-                        );
-                        self.try_api(second, &body, &query.chain, meta)
-                            .await
-                            .map_err(|second_err| {
-                                anyhow!(
-                                    "GMGN {} failed: {first_err:#}; GMGN {} failed: {second_err:#}",
-                                    first.label(),
-                                    second.label()
-                                )
-                            })
-                    }
+        let mut failures = Vec::new();
+        for &api in api_mode.versions_for(&query.chain) {
+            match self.try_api(api, &body, &query.chain, meta).await {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(err) => {
+                    debug!(
+                        api = api.label(),
+                        error = %format!("{err:#}"),
+                        "GMGN trenches snapshot unavailable"
+                    );
+                    failures.push(format!("GMGN {} failed: {err:#}", api.label()));
                 }
             }
-            GmgnApiMode::V1 => {
-                self.try_api(GmgnApiVersion::V1, &body, &query.chain, meta)
-                    .await
-            }
-            GmgnApiMode::V2 => {
-                self.try_api(GmgnApiVersion::V2, &body, &query.chain, meta)
-                    .await
-            }
         }
+        bail!("{}", failures.join("; "))
     }
 
     async fn try_api(
@@ -1712,12 +1697,106 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_tries_v1_first_on_solana_and_v2_first_elsewhere() {
+    fn auto_mode_uses_only_v1_on_solana_and_v2_then_v1_elsewhere() {
         use GmgnApiVersion::{V1, V2};
-        assert_eq!(GmgnApiMode::auto_order("sol"), [V1, V2]);
-        assert_eq!(GmgnApiMode::auto_order("SOL"), [V1, V2]);
-        assert_eq!(GmgnApiMode::auto_order("bsc"), [V2, V1]);
-        assert_eq!(GmgnApiMode::auto_order("robinhood"), [V2, V1]);
+        assert_eq!(GmgnApiMode::Auto.versions_for("sol"), [V1]);
+        assert_eq!(GmgnApiMode::Auto.versions_for("SOL"), [V1]);
+        assert_eq!(GmgnApiMode::Auto.versions_for("bsc"), [V2, V1]);
+        assert_eq!(GmgnApiMode::Auto.versions_for("robinhood"), [V2, V1]);
+        assert_eq!(GmgnApiMode::V1.versions_for("bsc"), [V1]);
+        assert_eq!(GmgnApiMode::V2.versions_for("sol"), [V2]);
+    }
+
+    /// Serve the trenches endpoints on localhost: `failing` answers HTTP 503, the other version
+    /// answers with a valid snapshot. Returns the base URL and the request paths seen so far.
+    async fn mock_trenches_api(
+        failing: GmgnApiVersion,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                    let complete = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        body.len() >= len
+                    });
+                    if n == 0 || complete {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&req).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_owned();
+                let (status, body) = if path == failing.path() {
+                    ("503 Service Unavailable", "unavailable")
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"code":0,"data":[{"new_creation":{"filter_id":"f_nc_1","version":"C1","tokens":[]}}]}"#,
+                    )
+                };
+                seen.lock().unwrap().push(path);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (base, paths)
+    }
+
+    fn local_http_client(http_base: String) -> GmgnHttpClient {
+        GmgnHttpClient {
+            client: wreq::Client::builder().no_proxy().build().unwrap(),
+            http_base,
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_reports_solana_v1_failure_instead_of_using_v2() {
+        let (base, paths) = mock_trenches_api(GmgnApiVersion::V1).await;
+        let err = local_http_client(base)
+            .fetch_snapshot(
+                &GmgnTrenchesQuery::for_chain("sol"),
+                GmgnApiMode::Auto,
+                None,
+            )
+            .await
+            .expect_err("a failed v1 request must not be hidden by the slow v2 feed");
+        assert!(format!("{err:#}").contains("HTTP 503"), "{err:#}");
+        assert_eq!(*paths.lock().unwrap(), [GMGN_TRENCHES_V1_PATH]);
+    }
+
+    #[tokio::test]
+    async fn auto_mode_still_falls_back_to_v1_on_bsc() {
+        let (base, paths) = mock_trenches_api(GmgnApiVersion::V2).await;
+        let snapshot = local_http_client(base)
+            .fetch_snapshot(
+                &GmgnTrenchesQuery::for_chain("bsc"),
+                GmgnApiMode::Auto,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.filter_id, "f_nc_1");
+        assert_eq!(
+            *paths.lock().unwrap(),
+            [GMGN_TRENCHES_V2_PATH, GMGN_TRENCHES_V1_PATH]
+        );
     }
 
     #[test]
