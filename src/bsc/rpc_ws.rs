@@ -433,10 +433,12 @@ pub fn parse_bsc_log_notification_frame(
         .and_then(Value::as_str)
         .and_then(parse_hex_u64)
         .unwrap_or(0);
+    // Treat zero as "unknown"; read as 1970 it would make every token predate the run.
     let block_timestamp = result
         .get("blockTimestamp")
         .and_then(Value::as_str)
-        .and_then(parse_hex_u64);
+        .and_then(parse_hex_u64)
+        .filter(|secs| *secs > 0);
     let tx_hash = result
         .get("transactionHash")
         .and_then(Value::as_str)
@@ -950,6 +952,11 @@ mod tests {
             .expect("should parse Four.meme V2 TokenCreate");
         assert_eq!(ev.block_number, 0x84ff5e1);
         assert_eq!(ev.block_timestamp, Some(0x6b20fae9));
+
+        let unset = frame.replace("0x6b20fae9", "0x0");
+        let untimed = parse_bsc_log_notification_frame(&unset, "2026-12-15T08:30:00.000Z", None)
+            .expect("should parse without a block time");
+        assert_eq!(untimed.block_timestamp, None);
         assert_eq!(ev.source.as_deref(), Some("pn"));
         assert_eq!(ev.token.launchpad, BscLaunchpad::Fourmeme);
         assert_eq!(

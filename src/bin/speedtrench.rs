@@ -989,6 +989,23 @@ fn process_event(
                 warn!(error = %err, "failed to append BSC RPC JSONL log");
             }
 
+            if let Some(block_timestamp) = obs.event.block_timestamp
+                && tracker.note_block_time(
+                    &obs.source_name,
+                    &obs.event.token.address,
+                    block_timestamp,
+                    obs.wall_utc_ms,
+                )
+            {
+                info!(
+                    source = %obs.source_name,
+                    token = %obs.event.token.address,
+                    block = obs.event.block_number,
+                    "ignored token created before the run started"
+                );
+                return;
+            }
+
             let meta = ObservationMeta {
                 slot: Some(obs.event.block_number),
                 signature: Some(obs.event.tx_hash.clone()),

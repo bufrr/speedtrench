@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     path::Path,
     time::Instant,
@@ -8,7 +8,11 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::core::now_rfc3339_millis;
+use crate::core::{now_rfc3339_millis, now_utc};
+
+/// Median delay behind block time above which a source is reported as lagging. Healthy BSC
+/// nodes measured 0.4-0.8 s (1.5 s at most), a lagging route 6-15 s.
+const BLOCK_LAG_WARNING_MS: f64 = 3_000.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationMeta {
@@ -61,6 +65,15 @@ struct SourceRuntimeState {
     status: String,
     raw_events: usize,
     rtt_samples_ms: Vec<f64>,
+    block_lag_samples_ms: Vec<f64>,
+}
+
+impl SourceRuntimeState {
+    fn block_lag_p50_ms(&self) -> Option<f64> {
+        let mut sorted = self.block_lag_samples_ms.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        (!sorted.is_empty()).then(|| nearest_rank_percentile(&sorted, 50))
+    }
 }
 
 impl Default for SourceRuntimeState {
@@ -70,6 +83,7 @@ impl Default for SourceRuntimeState {
             status: "idle".to_owned(),
             raw_events: 0,
             rtt_samples_ms: Vec::new(),
+            block_lag_samples_ms: Vec::new(),
         }
     }
 }
@@ -127,6 +141,17 @@ pub struct SourceStats {
     pub rtt_avg_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_max_ms: Option<f64>,
+    /// Median of arrival time minus block time, for sources that report block times.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_lag_p50_ms: Option<f64>,
+}
+
+impl SourceStats {
+    /// The median delay behind block time when it is large enough to distort the comparison.
+    pub fn excessive_block_lag_ms(&self) -> Option<f64> {
+        self.block_lag_p50_ms
+            .filter(|ms| *ms >= BLOCK_LAG_WARNING_MS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -191,6 +216,10 @@ pub struct BenchmarkSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_display: Option<String>,
     pub total_unique_mints: usize,
+    /// Tokens left out because their block predates the run, so only a late source could
+    /// still deliver them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ignored_pre_run: usize,
     pub sources: Vec<SourceStats>,
     pub pairwise: Vec<PairwiseStats>,
     pub okx_send_timestamp_vs_observation: Vec<PairwiseStats>,
@@ -200,11 +229,13 @@ pub struct BenchmarkSummary {
 /// Single-clock (`std::time::Instant`) multi-source first-seen tracker.
 pub struct LatencyTracker {
     started_at: Instant,
+    started_wall_utc_ms: i64,
     proxy_display: Option<String>,
     sources: Vec<String>,
     runtime_state: HashMap<String, SourceRuntimeState>,
     per_mint: HashMap<String, HashMap<String, FirstSeen>>,
     subscribed_launchpads: HashMap<String, Vec<&'static str>>,
+    pre_run_mints: HashSet<String>,
 }
 
 fn launchpad_labels(observations: &HashMap<String, FirstSeen>) -> BTreeSet<&str> {
@@ -224,11 +255,13 @@ impl LatencyTracker {
         }
         Self {
             started_at: Instant::now(),
+            started_wall_utc_ms: now_utc().0,
             proxy_display: None,
             sources,
             runtime_state: HashMap::new(),
             per_mint: HashMap::new(),
             subscribed_launchpads: HashMap::new(),
+            pre_run_mints: HashSet::new(),
         }
     }
 
@@ -318,11 +351,40 @@ impl LatencyTracker {
         }
     }
 
+    /// Note the block time (Unix seconds) of a token delivered by `source`. Call before `record`.
+    ///
+    /// A token whose block predates the run is dropped from the comparison for every source:
+    /// the others may have reported it before the run began, so its absence there is no miss and
+    /// its arrival says nothing about speed. Returns `true` in that case. Block times are whole
+    /// seconds, so a token from the second the run started in is kept.
+    pub fn note_block_time(
+        &mut self,
+        source: &str,
+        mint: &str,
+        block_timestamp_secs: u64,
+        wall_utc_ms: i64,
+    ) -> bool {
+        self.register_source(source);
+        let block_secs = i64::try_from(block_timestamp_secs).unwrap_or(i64::MAX);
+        let state = self.runtime_state.entry(source.to_owned()).or_default();
+        state
+            .block_lag_samples_ms
+            .push(wall_utc_ms.saturating_sub(block_secs.saturating_mul(1000)) as f64);
+
+        let pre_run = block_secs < self.started_wall_utc_ms.div_euclid(1000);
+        if pre_run {
+            self.per_mint.remove(mint);
+            self.pre_run_mints.insert(mint.to_owned());
+        }
+        pre_run
+    }
+
     /// Record a `(source, mint)` observation using the shared process monotonic clock.
     ///
     /// When `allow_new_mints` is `false` (used during post-duration grace drain),
     /// observations for mints not already seen by another source are ignored.
-    /// Returns `None` if `(source, mint)` was already recorded or skipped by grace mode.
+    /// Returns `None` if `(source, mint)` was already recorded, skipped by grace mode, or the
+    /// token predates the run (see [`Self::note_block_time`]).
     #[allow(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
@@ -336,7 +398,9 @@ impl LatencyTracker {
     ) -> Option<RecordOutcome> {
         self.register_source(source);
 
-        if !allow_new_mints && !self.per_mint.contains_key(mint) {
+        if self.pre_run_mints.contains(mint)
+            || (!allow_new_mints && !self.per_mint.contains_key(mint))
+        {
             return None;
         }
 
@@ -443,6 +507,7 @@ impl LatencyTracker {
                     rtt_p50_ms,
                     rtt_avg_ms,
                     rtt_max_ms,
+                    block_lag_p50_ms: state.and_then(SourceRuntimeState::block_lag_p50_ms),
                 }
             })
             .collect();
@@ -615,6 +680,7 @@ impl LatencyTracker {
             elapsed_secs,
             proxy_display: self.proxy_display.clone(),
             total_unique_mints,
+            ignored_pre_run: self.pre_run_mints.len(),
             sources,
             pairwise,
             okx_send_timestamp_vs_observation,
@@ -712,6 +778,30 @@ pub fn compute_pairwise_from_deltas(
     })
 }
 
+/// Plain-text caveats about data quality, shared by the Markdown and HTML reports.
+pub fn data_quality_notes(summary: &BenchmarkSummary) -> Vec<String> {
+    let mut notes: Vec<String> = summary
+        .sources
+        .iter()
+        .filter_map(|s| {
+            s.excessive_block_lag_ms().map(|ms| {
+                format!(
+                    "Warning: {} runs {:.1} s behind block time (median). Its node or route is lagging, or this machine's clock is wrong; do not use its latency numbers.",
+                    s.source,
+                    ms / 1000.0
+                )
+            })
+        })
+        .collect();
+    if summary.ignored_pre_run > 0 {
+        notes.push(format!(
+            "Note: {} token(s) created before the run started were ignored.",
+            summary.ignored_pre_run
+        ));
+    }
+    notes
+}
+
 /// Format a [`BenchmarkSummary`] as readable Markdown / ASCII tables.
 pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
     let mut out = String::new();
@@ -755,6 +845,9 @@ pub fn format_summary_markdown(summary: &BenchmarkSummary) -> String {
             s.coverage_pct,
             rtt_text
         );
+    }
+    for note in data_quality_notes(summary) {
+        let _ = writeln!(out, "\n> {note}");
     }
     if summary.sources.iter().any(|s| s.other_launchpads > 0) {
         let _ = writeln!(
@@ -1120,6 +1213,65 @@ mod tests {
             (0, 4, 0)
         );
         assert_eq!(dead.coverage_pct, 0.0);
+    }
+
+    #[test]
+    fn tokens_created_before_the_run_are_ignored_for_every_source() {
+        let mut tracker = LatencyTracker::new(vec!["bsc:late".to_owned(), "okx:pub".to_owned()]);
+        let start_ms = tracker.started_wall_utc_ms;
+        let start_secs = u64::try_from(start_ms / 1000).unwrap();
+
+        // OKX reported a pre-run token too; the late block-stamped arrival removes it again.
+        source_stats(&mut tracker, &[("okx:pub", "Old", Some("okx:1"))]);
+        assert!(tracker.note_block_time("bsc:late", "Old", start_secs - 5, start_ms + 9_000));
+        // Blocks from the second the run started in, and later ones, count.
+        assert!(!tracker.note_block_time("bsc:late", "New", start_secs, start_ms + 1_000));
+        let stats = source_stats(
+            &mut tracker,
+            &[
+                ("bsc:late", "Old", Some("flap")),
+                ("okx:pub", "Old", Some("okx:1")),
+                ("bsc:late", "New", Some("flap")),
+                ("okx:pub", "New", Some("okx:1")),
+            ],
+        );
+        for source in ["bsc:late", "okx:pub"] {
+            let s = &stats[source];
+            assert_eq!((s.total_seen, s.missed), (1, 0), "{source}");
+        }
+        let summary = tracker.summarize();
+        assert_eq!(
+            (summary.total_unique_mints, summary.ignored_pre_run),
+            (1, 1)
+        );
+        assert!(
+            format_summary_markdown(&summary)
+                .contains("1 token(s) created before the run started were ignored")
+        );
+    }
+
+    #[test]
+    fn warns_when_a_source_lags_behind_block_time() {
+        let mut tracker = LatencyTracker::new(vec!["bsc:ok".to_owned(), "bsc:late".to_owned()]);
+        let start_ms = tracker.started_wall_utc_ms;
+        let block = u64::try_from(start_ms / 1000).unwrap() + 10;
+        let block_ms = i64::try_from(block).unwrap() * 1000;
+        for (i, lag) in [400, 700, 1_500].into_iter().enumerate() {
+            tracker.note_block_time("bsc:ok", &format!("T{i}"), block, block_ms + lag);
+            tracker.note_block_time("bsc:late", &format!("T{i}"), block, block_ms + lag * 20);
+        }
+        let summary = tracker.summarize();
+        let lag = |name: &str| {
+            let s = summary.sources.iter().find(|s| s.source == name).unwrap();
+            (s.block_lag_p50_ms, s.excessive_block_lag_ms())
+        };
+        assert_eq!(lag("bsc:ok"), (Some(700.0), None));
+        assert_eq!(lag("bsc:late"), (Some(14_000.0), Some(14_000.0)));
+
+        let notes = data_quality_notes(&summary);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("bsc:late runs 14.0 s behind block time"));
+        assert!(crate::core::report::render_html_report(&summary).contains("bsc:late runs 14.0 s"));
     }
 
     #[test]
